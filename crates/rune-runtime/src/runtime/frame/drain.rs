@@ -226,6 +226,7 @@ impl RuntimeCore {
             }
             let Queued {
                 mut action, at, input, space_suppressed, press_activation, a11y_fence, mods_snapshot,
+                coalesced_gen: _,
             } = queued;
             if let Some(gesture) = scroll_x::wheel_action_gesture(&action) {
                 self.scroll.take_draining_wheel(gesture);
