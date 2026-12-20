@@ -156,6 +156,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub press_activation: Option<crate::PressActivation>,
     #[doc(hidden)] pub a11y_fence: Option<crate::runtime::semantic::QueuedActionFence>,
     #[doc(hidden)] pub mods_snapshot: Option<ModifiersSnapshot>,
+    #[doc(hidden)] pub coalesced_gen: u64,
 }
 
 impl Queued {
@@ -171,6 +172,7 @@ impl Queued {
             press_activation: None,
             a11y_fence: None,
             mods_snapshot: None,
+            coalesced_gen: 0,
         }
     }
 }
@@ -182,6 +184,9 @@ impl Queued {
     /// Number of leading entries spliced in by resolved paste replies since the last drain, so
     /// multiple replies in one turn preserve strict FIFO order ahead of later queued actions.
     paste_resolved_len: usize,
+    /// Monotonic count of unpressed mouse `Action::PointerMove` pushes coalesced into the tail
+    /// entry since this queue was created.
+    coalesced_moves: u64,
 }
 
 impl Action {
@@ -292,6 +297,39 @@ impl ActionQueue {
         // callbacks don't become input unless queued inside an active host input scope.
         let at = crate::input::time::current();
         let input = action.is_user_input_by_default() || at.is_some();
+        if let Action::PointerMove(path, ev) = action {
+            if !ev.pressing
+                && ev.telemetry.kind == crate::PointerKind::Mouse
+                && let Some(tail) = self.items.last_mut()
+                && !tail.space_suppressed
+                && tail.press_activation == press_activation
+                && tail.a11y_fence.is_none()
+                && tail.mods_snapshot.is_none()
+                && let Action::PointerMove(tail_path, tail_ev) = &mut tail.action
+                && *tail_path == path
+                && !tail_ev.pressing
+                && tail_ev.telemetry.kind == crate::PointerKind::Mouse
+                && tail_ev.telemetry.id == ev.telemetry.id
+            {
+                *tail_ev = ev;
+                tail.at = at;
+                tail.input |= input;
+                self.coalesced_moves = self.coalesced_moves.wrapping_add(1);
+                tail.coalesced_gen = self.coalesced_moves;
+                return;
+            }
+            self.items.push(Queued {
+                action: Action::PointerMove(path, ev),
+                at,
+                input,
+                space_suppressed: false,
+                press_activation,
+                a11y_fence: None,
+                mods_snapshot: None,
+                coalesced_gen: 0,
+            });
+            return;
+        }
         self.items.push(Queued {
             action,
             at,
@@ -300,6 +338,7 @@ impl ActionQueue {
             press_activation,
             a11y_fence: None,
             mods_snapshot: None,
+            coalesced_gen: 0,
         });
     }
     /// Queues an accessibility action tagged with its execution-time staleness fence.
@@ -318,6 +357,7 @@ impl ActionQueue {
             press_activation: None,
             a11y_fence: Some(fence),
             mods_snapshot: None,
+            coalesced_gen: 0,
         });
     }
     /// Marks only an outstanding (not yet followed by Space key-up) queued Space key-down as
@@ -403,8 +443,10 @@ impl ActionQueue {
         std::collections::VecDeque::from(self.items)
     }
     #[inline] #[doc(hidden)] pub fn capacity(&self) -> usize { self.items.capacity() }
-    #[inline] #[doc(hidden)] pub fn from_empty_vec(mut items: Vec<Queued>) -> Self { items.clear(); Self { items, paste_resolved_len: 0 } }
+    #[inline] #[doc(hidden)] pub fn from_empty_vec(mut items: Vec<Queued>) -> Self { items.clear(); Self { items, paste_resolved_len: 0, coalesced_moves: 0 } }
     #[inline] #[doc(hidden)] pub fn into_vec(self) -> Vec<Queued> { self.items }
+    #[inline] #[doc(hidden)] pub fn coalesced_moves(&self) -> u64 { self.coalesced_moves }
+    #[inline] #[doc(hidden)] pub fn entry_at(&self, index: usize) -> Option<&Queued> { self.items.get(index) }
     #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub fn items_ptr(&self) -> *const Queued { self.items.as_ptr() }
     #[doc(hidden)] pub fn iter(
         &self,
@@ -505,6 +547,7 @@ impl FromIterator<Queued> for ActionQueue {
         Self {
             items: queued.into_iter().collect(),
             paste_resolved_len: 0,
+            coalesced_moves: 0,
         }
     }
 }
@@ -775,7 +818,7 @@ impl IntoIterator for ActionQueue {
 ) -> ActionQueue {
     if ended.is_empty() {
         for a in queue.iter() { match a { Action::DragStart(_) => *open += 1, Action::DragEnd(..) => *open = open.saturating_sub(1), _ => {} } }
-        return ActionQueue { items: queue.items, paste_resolved_len: 0 };
+        return ActionQueue { items: queue.items, paste_resolved_len: 0, coalesced_moves: queue.coalesced_moves };
     }
     let mut ended = ended.into_iter().map(|(path, outcome)| Queued {
         action: Action::DragEnd(path.into(), outcome),
@@ -785,6 +828,7 @@ impl IntoIterator for ActionQueue {
         press_activation: None,
         a11y_fence: None,
         mods_snapshot: None,
+        coalesced_gen: 0,
     });
     let mut out = Vec::with_capacity(queue.len() + ended.len());
     for queued in queue {
@@ -810,5 +854,102 @@ impl IntoIterator for ActionQueue {
     ActionQueue {
         items: out,
         paste_resolved_len: 0,
+        coalesced_moves: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn move_ev(x: f32, y: f32, pressing: bool, kind: crate::PointerKind, id: u64) -> PointerEvent {
+        let mut ev = PointerEvent::default();
+        ev.x = x;
+        ev.y = y;
+        ev.window_x = x;
+        ev.window_y = y;
+        ev.pressing = pressing;
+        ev.telemetry.kind = kind;
+        ev.telemetry.id = id;
+        ev
+    }
+
+    #[test]
+    fn coalesces_consecutive_unpressed_mouse_moves_only() {
+        let mut q = ActionQueue::default();
+        let t1 = rune_core::time::now();
+        let t2 = t1 + std::time::Duration::from_millis(4);
+        let t3 = t2 + std::time::Duration::from_millis(4);
+
+        {
+            let _s = crate::input::time::scope(Some(t1));
+            q.push(Action::PointerMove("panel".into(), move_ev(1.0, 2.0, false, crate::PointerKind::Mouse, 0)));
+        }
+        assert_eq!(q.coalesced_moves(), 0);
+        {
+            let _s = crate::input::time::scope(Some(t2));
+            q.push(Action::PointerMove("panel".into(), move_ev(5.0, 6.0, false, crate::PointerKind::Mouse, 0)));
+        }
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.coalesced_moves(), 1);
+        let tail = &q.items[0];
+        assert_eq!(tail.at, Some(t2));
+        assert!(tail.input);
+        match &tail.action {
+            Action::PointerMove(p, ev) => {
+                assert_eq!(p.as_str(), "panel");
+                assert_eq!((ev.x, ev.y), (5.0, 6.0));
+            }
+            _ => panic!("expected PointerMove"),
+        }
+
+        // Different path does not coalesce.
+        {
+            let _s = crate::input::time::scope(Some(t3));
+            q.push(Action::PointerMove("other".into(), move_ev(9.0, 10.0, false, crate::PointerKind::Mouse, 0)));
+        }
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.coalesced_moves(), 1);
+
+        // Intervening non-move event prevents coalescing.
+        q.push(Action::Hover("other".into()));
+        q.push(Action::PointerMove("other".into(), move_ev(11.0, 12.0, false, crate::PointerKind::Mouse, 0)));
+        assert_eq!(q.len(), 4);
+
+        // Snapshot of modifiers prevents coalescing into the snapped move.
+        q.snapshot_modifiers(crate::Mods::default(), crate::KeyModifierState::default());
+        q.push(Action::PointerMove("other".into(), move_ev(13.0, 14.0, false, crate::PointerKind::Mouse, 0)));
+        assert_eq!(q.len(), 5);
+
+        // Different pointer ID does not coalesce.
+        q.push(Action::PointerMove("other".into(), move_ev(15.0, 16.0, false, crate::PointerKind::Mouse, 2)));
+        assert_eq!(q.len(), 6);
+
+        // Pressed mouse moves do NOT coalesce (even on same path/id).
+        q.push(Action::PointerMove("other".into(), move_ev(17.0, 18.0, true, crate::PointerKind::Mouse, 2)));
+        q.push(Action::PointerMove("other".into(), move_ev(19.0, 20.0, true, crate::PointerKind::Mouse, 2)));
+        assert_eq!(q.len(), 8);
+
+        // Pen/stylus moves with distinct pressure/tilt/barrel/eraser do NOT coalesce.
+        let mut pen1 = move_ev(21.0, 22.0, false, crate::PointerKind::Pen, 7);
+        let mut m1 = crate::PointerMetrics::default();
+        m1.pressure = Some(0.2);
+        m1.tilt_x = 10.0;
+        pen1.telemetry.metrics = Some(m1);
+        let mut pen2 = move_ev(23.0, 24.0, false, crate::PointerKind::Pen, 7);
+        let mut m2 = crate::PointerMetrics::default();
+        m2.pressure = Some(0.8);
+        m2.tilt_x = -15.0;
+        m2.eraser = true;
+        pen2.telemetry.metrics = Some(m2);
+        q.push(Action::PointerMove("other".into(), pen1));
+        q.push(Action::PointerMove("other".into(), pen2));
+        assert_eq!(q.len(), 10);
+
+        // Touch moves do NOT coalesce.
+        q.push(Action::PointerMove("other".into(), move_ev(25.0, 26.0, false, crate::PointerKind::Touch, 3)));
+        q.push(Action::PointerMove("other".into(), move_ev(27.0, 28.0, false, crate::PointerKind::Touch, 3)));
+        assert_eq!(q.len(), 12);
+        assert_eq!(q.coalesced_moves(), 1);
     }
 }

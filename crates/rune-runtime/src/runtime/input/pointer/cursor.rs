@@ -417,6 +417,7 @@ impl RuntimeCore {
         let was_dirty = self.commit.dirty;
         let prev_commit_gen = self.commit.commit_gen();
         let queued = self.frame.queue.len();
+        let coalesced_moves = self.frame.queue.coalesced_moves();
         let capture_inside = self.pointer.press_inside();
         let prev_link = self.hovered_link();
         let prev_link_pressed = self
@@ -441,6 +442,7 @@ impl RuntimeCore {
         let sel_dragging = self.edit.selectable.phase.dragging();
         if (!was_dirty && self.commit.dirty)
             || self.frame.queue.len() != queued
+            || self.frame.queue.coalesced_moves() != coalesced_moves
             || self.pointer.press_inside() != capture_inside
             || self.pointer.drag_out_request.is_some()
             || self.host.titlebar.action.is_some()
