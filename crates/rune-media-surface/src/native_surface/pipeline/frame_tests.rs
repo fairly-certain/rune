@@ -929,3 +929,53 @@ fn collect_sampled_surfaces_skips_offscreen_and_preserves_multi_prepare_order() 
     renderer.collect_sampled_surfaces(&mut out);
     assert!(out.is_empty());
 }
+
+#[test]
+fn completion_observer_delivers_cpu_timings_without_timestamp_queries() {
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let surface = NativeSurface::new();
+    surface.push_bytes(solid_bgra(8, 8, [0, 200, 100, 255]), 42).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    surface.set_completion_observer(Arc::new(move |t| {
+        tx.send(t).ok();
+    }));
+    assert!(surface.observed());
+    assert!(!surface.wants_gpu_timestamps());
+
+    let target = Offscreen::new(&gpu.device, 8, 8);
+    renderer.prepare(&gpu.device, &gpu.queue, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8));
+    assert!(renderer.timestamp_writes().is_none(), "completion observer must not allocate timestamp writes");
+
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                view: &target.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
+            })],
+            timestamp_writes: renderer.timestamp_writes(),
+            ..Default::default()
+        });
+        renderer.draw(&mut pass, 0);
+    }
+    target.copy(&mut encoder);
+    renderer.submit(&gpu.queue, encoder);
+    let _ = target.read(&gpu.device);
+
+    let t_submit = gpu.wait(&rx, std::time::Duration::from_secs(10)).expect("submit timing");
+    let t_done = gpu.wait(&rx, std::time::Duration::from_secs(10)).expect("completion timing");
+    assert_eq!(t_submit.frame_id, 42);
+    assert!(t_submit.completed_at.is_none());
+    assert_eq!(t_submit.gpu_start_seconds, None);
+    assert_eq!(t_submit.gpu_end_seconds, None);
+    assert_eq!(t_done.frame_id, 42);
+    assert!(t_done.completed_at.is_some());
+    assert_eq!(t_done.gpu_start_seconds, None);
+    assert_eq!(t_done.gpu_end_seconds, None);
+    assert_eq!(surface.counts(), (1, 1));
+    assert_eq!(renderer.timing_buffer_allocations(), 0, "completion observer must allocate 0 timing buffers");
+}
