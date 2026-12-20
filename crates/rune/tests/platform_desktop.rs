@@ -488,6 +488,15 @@ pub mod platform {
     #[cfg(all(test, not(target_os = "macos")))]
     #[doc(hidden)]
     #[path = "."]
+    pub mod macos_drop_ops {
+        #[allow(unused_imports, ambiguous_glob_reexports)]
+        pub use rune_host::platform::macos_drop_ops::*;
+        #[path = "macos/drop_ops_tests.rs"]
+        mod tests;
+    }
+    #[cfg(all(test, not(target_os = "macos")))]
+    #[doc(hidden)]
+    #[path = "."]
     pub mod macos_launch_policy {
         #[allow(unused_imports, ambiguous_glob_reexports)]
         pub use rune_host::platform::macos_launch_policy::*;

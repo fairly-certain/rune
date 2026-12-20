@@ -564,3 +564,151 @@ fn already_deleted_ephemeral_file_falls_back_to_pasteboard_image_bytes() {
     // SAFETY: `item1` is a live `NSPasteboardItem` returned from `items(&pb)`.
     assert!(unsafe { stage_file_item(item1, path1) }.is_none());
 }
+
+#[test]
+fn file_drag_set_feedback_key_controls_refusal_and_operation_resolution() {
+    let key = 0xd0d2;
+    let _guard = register(key);
+    let mask = NS_DRAG_OP_COPY | NS_DRAG_OP_MOVE | NS_DRAG_OP_LINK;
+
+    push(key, FileStep::EnterWith {
+        paths: vec!["/tmp/a.png".into()],
+        at: (4.0, 5.0),
+        mods: crate::Mods::NONE,
+        allowed: crate::DragOperations::ALL,
+        operation: None,
+    });
+    assert_eq!(drag_feedback_state(key), (true, None));
+    assert!(can_prepare_drop(true, drag_feedback_state(key).1));
+
+    set_feedback_key(key, Some(&crate::DropFeedback::none()));
+    let (is_over, fb) = drag_feedback_state(key);
+    assert!(is_over);
+    assert_eq!(resolve_ns_operation(mask, fb), NS_DRAG_OP_NONE);
+    assert!(!can_prepare_drop(is_over, fb));
+
+    set_feedback_key(key, Some(&crate::DropFeedback::move_files()));
+    let (is_over, fb) = drag_feedback_state(key);
+    assert_eq!(resolve_ns_operation(mask, fb), NS_DRAG_OP_MOVE);
+    assert!(can_prepare_drop(is_over, fb));
+
+    push(key, FileStep::MoveWith {
+        at: (6.0, 7.0),
+        mods: crate::Mods::SHIFT,
+        allowed: crate::DragOperations::ALL,
+        operation: None,
+    });
+    push(key, FileStep::MoveWith {
+        at: (8.0, 9.0),
+        mods: crate::Mods::ALT,
+        allowed: crate::DragOperations::ALL,
+        operation: None,
+    });
+    push(key, FileStep::DropWith {
+        paths: vec!["/tmp/a.png".into()],
+        at: (8.0, 9.0),
+        mods: crate::Mods::ALT,
+        allowed: crate::DragOperations::ALL,
+        operation: Some(crate::DragOperation::Move),
+    });
+    assert_eq!(drag_feedback_state(key), (false, None));
+    let steps = take_key(key);
+    assert_eq!(steps.len(), 3);
+    assert!(matches!(steps[1], FileStep::MoveWith { at: (8.0, 9.0), mods: crate::Mods::ALT, .. }));
+}
+
+#[test]
+fn spawn_image_drop_with_meta_preserves_drop_metadata() {
+    use std::sync::mpsc;
+
+    let meta = DropMeta {
+        mods: crate::Mods::SHIFT,
+        allowed: crate::DragOperations::COPY | crate::DragOperations::MOVE,
+        operation: None,
+    };
+    let (tx, rx) = mpsc::channel();
+    assert!(staging::spawn_image_drop_with_meta(
+        vec![StagedEntry::File(PathBuf::from("/tmp/keep.txt"))],
+        (12.0, 34.0),
+        meta,
+        move |step| { tx.send(step).ok(); },
+    ));
+    assert_eq!(
+        rx.recv().unwrap(),
+        FileStep::DropWith {
+            paths: vec![PathBuf::from("/tmp/keep.txt")],
+            at: (12.0, 34.0),
+            mods: crate::Mods::SHIFT,
+            allowed: crate::DragOperations::COPY | crate::DragOperations::MOVE,
+            operation: None,
+        },
+    );
+}
+
+#[test]
+fn late_async_push_drop_for_preserves_newer_drag_in_same_window() {
+    let key = 0xd0d3;
+    let guard = register(key);
+    let tok = guard.token;
+
+    push(key, FileStep::EnterWith {
+        paths: vec!["/tmp/first.png".into()],
+        at: (1.0, 2.0),
+        mods: crate::Mods::NONE,
+        allowed: crate::DragOperations::ALL,
+        operation: None,
+    });
+    let old_drag_id = current_drag_id(key);
+    assert!(old_drag_id >= 1);
+    clear_over(key);
+
+    push(key, FileStep::EnterWith {
+        paths: vec!["/tmp/second.png".into()],
+        at: (20.0, 30.0),
+        mods: crate::Mods::SHIFT,
+        allowed: crate::DragOperations::ALL,
+        operation: None,
+    });
+    let new_drag_id = current_drag_id(key);
+    assert_ne!(new_drag_id, old_drag_id);
+    set_feedback_key(key, Some(&crate::DropFeedback::new(None).accepts(crate::DragOperations::ALL)));
+
+    let all = NS_DRAG_OP_COPY | NS_DRAG_OP_MOVE | NS_DRAG_OP_LINK;
+    let (is_over, fb) = drag_feedback_state(key);
+    assert!(is_over);
+    assert_eq!(resolve_ns_operation_with_mods(all, fb, crate::Mods::SHIFT), NS_DRAG_OP_MOVE);
+    assert_eq!(resolve_ns_operation_with_mods(all, fb, crate::Mods::ALT), NS_DRAG_OP_LINK);
+
+    // Late async delivery for drag 1 converts to DropDetachedWith and preserves drag 2's state.
+    let late = FileStep::DropWith {
+        paths: vec!["/tmp/first.png".into()],
+        at: (1.0, 2.0),
+        mods: crate::Mods::NONE,
+        allowed: crate::DragOperations::ALL,
+        operation: None,
+    };
+    push_drop_for(key, tok, old_drag_id, late);
+    push_drop_for(key, tok, old_drag_id, FileStep::Leave);
+    assert_eq!(drag_state(key), (true, false, Some(true)));
+    assert_eq!(current_drag_id(key), new_drag_id);
+    assert_eq!(
+        take_key(key).last(),
+        Some(&FileStep::DropDetachedWith {
+            paths: vec!["/tmp/first.png".into()],
+            at: (1.0, 2.0),
+            mods: crate::Mods::NONE,
+            allowed: crate::DragOperations::ALL,
+            operation: None,
+        })
+    );
+
+    // Completing drag 2 clears state.
+    push_drop_for(key, tok, new_drag_id, FileStep::DropWith {
+        paths: vec!["/tmp/second.png".into()],
+        at: (20.0, 30.0),
+        mods: crate::Mods::SHIFT,
+        allowed: crate::DragOperations::ALL,
+        operation: None,
+    });
+    assert_eq!(drag_state(key), (false, false, None));
+}

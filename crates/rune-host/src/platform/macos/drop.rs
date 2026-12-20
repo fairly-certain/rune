@@ -5,6 +5,7 @@
 
 #![allow(unsafe_code)]
 
+#[doc(hidden)] pub mod ops;
 #[doc(hidden)] pub mod staging;
 
 use std::cell::{Cell, RefCell};
@@ -20,15 +21,23 @@ use rune_objc::app_kit::NSPasteboardItem;
 use rune_objc::app_kit::{NSPasteboard, NSView};
 use rune_objc::foundation::{NSArray, NSDictionary, NSError, NSOperationQueue, NSThread, NSURL};
 #[cfg(any(test, feature = "test-hooks"))]
-use rune_objc::{Class, Imp, Sel, class, msg_send_super, register_once, sel};
+use rune_objc::{Class, Imp, Sel, msg_send_super, register_once, sel};
 use rune_objc::{
-    AnyObject, NSPoint, NSString, RcBlock, Retained, autoreleasepool, lookup_class, msg_send,
+    AnyObject, NSPoint, NSString, RcBlock, Retained, autoreleasepool, class, lookup_class, msg_send,
 };
 use rune_core::fx::FxHashMap;
 use winit::platform::macos::{MacosDragDestination, WindowExtMacOS};
 
 use crate::window::FileStep;
 
+#[doc(hidden)] pub use ops::{
+    DestState, DragFeedbackOps, DropMeta, NS_DRAG_OP_COPY, NS_DRAG_OP_GENERIC, NS_DRAG_OP_LINK,
+    NS_DRAG_OP_MOVE, NS_DRAG_OP_NONE, can_prepare_drop, can_prepare_drop_with_mask,
+    can_prepare_drop_with_mask_and_mods, drag_operation_from_ns_op, drag_operations_from_ns_mask,
+    mods_from_cocoa_flags, ns_drag_operation_from_feedback,
+    ns_drag_operation_from_feedback_with_mods, operation, resolve_ns_operation,
+    resolve_ns_operation_with_mods,
+};
 #[doc(hidden)] pub use staging::file_path;
 #[cfg(any(test, feature = "test-hooks"))]
 use staging::{
@@ -36,22 +45,17 @@ use staging::{
     free_name, is_ephemeral_drop_path, url_stem, write_staged_image_with,
 };
 use staging::{
-    Item, PendingDrop, StagedEntry, drop_dir, drop_step, expected_promise_files, has_text_item,
-    items, materialize_entries, plain_file_paths, registered_types, spawn_image_drop_with,
-    stage_file_item, stage_image, stage_promise_fallback, text_from_pasteboard,
+    Item, PendingDrop, StagedEntry, drop_dir, drop_step_with, expected_promise_files,
+    has_text_item, items, materialize_entries, plain_file_paths, registered_types,
+    spawn_image_drop_with_meta, stage_file_item, stage_image, stage_promise_fallback,
+    text_from_pasteboard,
 };
 
 #[doc(hidden)] pub struct Dest {
     /// Identifies one window's registration so a late promise from a closed window cannot land in
     /// a later window allocated at the same content view address.
     #[doc(hidden)] pub token: u64,
-    #[doc(hidden)] pub steps: Vec<FileStep>,
-    /// A drag this view takes is over it.
-    #[doc(hidden)] pub over: bool,
-    /// Active drag carries plain text only (acceptance follows `set_feedback`).
-    over_text: bool,
-    /// Latest runtime `DropFeedback` acceptance for an active plain-text drag.
-    text_accepted: Option<bool>,
+    #[doc(hidden)] pub state: DestState,
 }
 
 thread_local! {
@@ -84,7 +88,7 @@ impl Drop for DropTarget {
         next
     });
     DESTS.with(|d| {
-        d.borrow_mut().insert(key, Dest { token, steps: Vec::new(), over: false, over_text: false, text_accepted: None });
+        d.borrow_mut().insert(key, Dest { token, state: DestState::default() });
     });
     DropTarget { key, token }
 }
@@ -123,10 +127,16 @@ impl MacosDragDestination for MacDropDestination {
         contained((), || if over(self.key) { push(self.key, FileStep::Leave); });
     }
 
-    fn prepare_for_drag_operation(&self, _view: &NSView, _info: &AnyObject) -> bool {
+    fn prepare_for_drag_operation(&self, view: &NSView, info: &AnyObject) -> bool {
         contained(false, || {
-            let (is_over, is_text, text_accepted) = drag_state(self.key);
-            is_over && !(is_text && text_accepted == Some(false))
+            // SAFETY: AppKit invokes `-prepareForDragOperation:` on the main thread with live
+            // `NSView` and `NSDraggingInfo`.
+            let (mask, at, mods) = unsafe {
+                let mask: usize = msg_send![info, draggingSourceOperationMask];
+                (mask, location(view, info), current_mods())
+            };
+            let (is_over, feedback_ops) = drag_feedback_state_for(self.key, at, mods);
+            can_prepare_drop_with_mask_and_mods(is_over, mask, feedback_ops, mods)
         })
     }
 
@@ -159,64 +169,63 @@ impl MacosDragDestination for MacDropDestination {
 }
 
 #[doc(hidden)] pub fn take_key(key: usize) -> Vec<FileStep> {
-    DESTS.with(|d| d.borrow_mut().get_mut(&key).map(|d| std::mem::take(&mut d.steps)).unwrap_or_default())
+    DESTS.with(|d| d.borrow_mut().get_mut(&key).map(|d| std::mem::take(&mut d.state.steps)).unwrap_or_default())
 }
 
-/// Syncs the runtime's hovered `DropFeedback` for an active plain-text drag on `window`.
+/// Syncs the runtime's hovered `DropFeedback` for any active drag (files, promises, images, or
+/// plain text) on `window`.
 #[doc(hidden)] pub fn set_feedback(window: &winit::window::Window, feedback: Option<&crate::el::DropFeedback>) {
-    let (Some(fb), Some(view)) = (feedback, super::geometry::rune_content_view(window)) else { return };
-    let accepted = !fb.accepted_operations().is_empty();
-    with_dest_mut(Retained::as_ptr(&view) as usize, None, |dest| {
-        if dest.over_text { dest.text_accepted = Some(accepted); }
-    });
+    let Some(view) = super::geometry::rune_content_view(window) else { return };
+    set_feedback_key(Retained::as_ptr(&view) as usize, feedback);
 }
 
-fn push_into(dest: &mut Dest, step: FileStep) {
-    // A move replaces the move before it: the host wants only the latest position.
-    if matches!(step, FileStep::Move(_)) && matches!(dest.steps.last(), Some(FileStep::Move(_))) { dest.steps.pop(); }
-    match step {
-        FileStep::Enter(..) | FileStep::EnterWith { .. } | FileStep::EnterFilesAndTextWith { .. } => {
-            (dest.over, dest.over_text, dest.text_accepted) = (true, false, None);
-        }
-        FileStep::EnterTextWith { .. } => {
-            (dest.over, dest.over_text, dest.text_accepted) = (true, true, None);
-        }
-        FileStep::Move(_) | FileStep::MoveWith { .. } => dest.over = true,
-        FileStep::Drop(..)
-        | FileStep::DropWith { .. }
-        | FileStep::DropTextWith { .. }
-        | FileStep::DropFilesAndTextWith { .. }
-        | FileStep::Leave => {
-            (dest.over, dest.over_text, dest.text_accepted) = (false, false, None);
-        }
-    }
-    dest.steps.push(step);
+#[doc(hidden)] pub fn set_feedback_key(key: usize, feedback: Option<&crate::el::DropFeedback>) {
+    if feedback.is_none() { return; }
+    with_dest_mut(key, None, |dest| dest.state.set_feedback(feedback));
 }
 
-#[doc(hidden)] pub fn push(key: usize, step: FileStep) { with_dest_mut(key, None, |dest| push_into(dest, step)); }
+#[doc(hidden)] pub fn push(key: usize, step: FileStep) {
+    with_dest_mut(key, None, |dest| dest.state.push_into(step));
+}
 
 #[doc(hidden)] pub fn push_for(key: usize, token: u64, step: FileStep) {
-    with_dest_mut(key, Some(token), |dest| push_into(dest, step));
+    with_dest_mut(key, Some(token), |dest| dest.state.push_into(step));
+}
+
+#[doc(hidden)] pub fn push_drop_for(key: usize, token: u64, drag_id: u64, step: FileStep) {
+    with_dest_mut(key, Some(token), |dest| dest.state.push_completed_drop(drag_id, step));
+}
+
+#[doc(hidden)] pub fn current_drag_id(key: usize) -> u64 {
+    DESTS.with(|d| d.borrow().get(&key).map_or(0, |d| d.state.drag_id))
 }
 
 #[doc(hidden)] pub fn token(key: usize) -> Option<u64> { DESTS.with(|d| d.borrow().get(&key).map(|d| d.token)) }
 
 #[doc(hidden)] pub fn drag_state(key: usize) -> (bool, bool, Option<bool>) {
-    DESTS.with(|d| d.borrow().get(&key).map_or((false, false, None), |d| (d.over, d.over_text, d.text_accepted)))
+    DESTS.with(|d| d.borrow().get(&key).map_or((false, false, None), |d| d.state.drag_state()))
 }
 
-#[doc(hidden)] pub fn over(key: usize) -> bool { drag_state(key).0 }
-
-fn clear_over(key: usize) {
-    with_dest_mut(key, None, |dest| (dest.over, dest.over_text, dest.text_accepted) = (false, false, None));
+#[doc(hidden)] pub fn drag_feedback_state(key: usize) -> (bool, Option<DragFeedbackOps>) {
+    DESTS.with(|d| d.borrow().get(&key).map_or((false, None), |d| (d.state.over, d.state.feedback_ops)))
 }
 
-/// The operation a drag gets: copy, else what the source calls generic, else none (a Rune
-/// window's own drag-out offers nothing to the app).
-#[doc(hidden)] pub fn operation(mask: usize) -> usize {
-    const COPY: usize = 1;
-    const GENERIC: usize = 4;
-    if mask & COPY != 0 { COPY } else if mask & GENERIC != 0 { GENERIC } else { 0 }
+#[doc(hidden)] pub fn drag_feedback_state_for(
+    key: usize,
+    at: (f32, f32),
+    mods: crate::Mods,
+) -> (bool, Option<DragFeedbackOps>) {
+    DESTS.with(|d| {
+        d.borrow()
+            .get(&key)
+            .map_or((false, None), |d| (d.state.over, d.state.effective_feedback(at, mods)))
+    })
+}
+
+#[doc(hidden)] pub fn over(key: usize) -> bool { drag_feedback_state(key).0 }
+
+#[doc(hidden)] pub fn clear_over(key: usize) {
+    with_dest_mut(key, None, |dest| dest.state.clear_over());
 }
 
 /// A promise drop's `NSFilePromiseReceiver`s, kept until the drop lands and then released on the
@@ -244,27 +253,41 @@ impl Drop for Receivers {
 
 /// Delivers a completed background drop onto the main dispatch queue, waking winit's run loop so
 /// `Host::flush_files` drains it on the next turn, and releases the drop's receivers there.
-fn deliver_on_main(key: usize, token: u64, paths: Vec<PathBuf>, at: (f32, f32), keep: &Mutex<Option<Receivers>>) {
+fn deliver_on_main(
+    key: usize, token: u64, drag_id: u64, paths: Vec<PathBuf>, at: (f32, f32), meta: DropMeta,
+    keep: &Mutex<Option<Receivers>>,
+) {
     let receivers = keep.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let step = drop_step(paths, at);
+    let step = drop_step_with(paths, at, meta);
     crate::platform::main_queue::on_main(move || {
-        push_for(key, token, step);
+        push_drop_for(key, token, drag_id, step);
         drop(receivers);
     });
 }
 
 fn finish_pending(
-    key: usize, token: u64, at: (f32, f32), pending: &Mutex<PendingDrop>,
-    keep: &Mutex<Option<Receivers>>, step: impl FnOnce(&mut PendingDrop) -> Option<Vec<PathBuf>>,
+    key: usize, token: u64, drag_id: u64, at: (f32, f32), meta: DropMeta,
+    pending: &Mutex<PendingDrop>, keep: &Mutex<Option<Receivers>>,
+    step: impl FnOnce(&mut PendingDrop) -> Option<Vec<PathBuf>>,
 ) {
     let done = step(&mut pending.lock().unwrap_or_else(|e| e.into_inner()));
-    if let Some(paths) = done { deliver_on_main(key, token, paths, at, keep); }
+    if let Some(paths) = done { deliver_on_main(key, token, drag_id, paths, at, meta, keep); }
 }
 
-fn spawn_image_drop(key: usize, token: u64, entries: Vec<StagedEntry>, at: (f32, f32)) -> bool {
-    spawn_image_drop_with(entries, at, move |step| {
-        crate::platform::main_queue::on_main(move || push_for(key, token, step));
+fn spawn_image_drop(
+    key: usize, token: u64, drag_id: u64, entries: Vec<StagedEntry>, at: (f32, f32), meta: DropMeta,
+) -> bool {
+    spawn_image_drop_with_meta(entries, at, meta, move |step| {
+        crate::platform::main_queue::on_main(move || push_drop_for(key, token, drag_id, step));
     })
+}
+
+/// Live modifier flags read from `+[NSEvent modifierFlags]` on the AppKit main thread.
+unsafe fn current_mods() -> crate::Mods {
+    // SAFETY: AppKit invokes drag destination callbacks on the main thread;
+    // `+[NSEvent modifierFlags]` returns `NSUInteger`.
+    let raw_flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
+    mods_from_cocoa_flags(raw_flags as u64)
 }
 
 /// The drag's position in `view`, in points from its top-left.
@@ -284,36 +307,40 @@ unsafe fn location(view: &NSView, info: &AnyObject) -> (f32, f32) {
     unsafe { Retained::retain_raw(raw) }.expect("NSDraggingInfo.draggingPasteboard returned null")
 }
 
-/// A drag entered or moved: Enter when it starts to be taken, then Move.
+/// A drag entered or moved: `EnterWith` / `EnterTextWith` when it starts to be taken, then
+/// `MoveWith`. Runtime `DropFeedback` governs the returned `NSDragOperation` for both files and
+/// plain text when fresh for `(at, mods)`; stale feedback or entry falls back to the
+/// modifier-aware source-mask resolver so AppKit never prematurely rejects a move-only, link-only,
+/// or newly moved drag before runtime evaluation.
 unsafe fn update(key: usize, view: &NSView, info: &AnyObject) -> usize {
     autoreleasepool(|| {
         // SAFETY: called on the main thread from AppKit drag destination callbacks; `view` is a live
         // `NSView`, `info` is a live `NSDraggingInfo`, and the selectors match `NSDraggingInfo`.
         unsafe {
             let mask: usize = msg_send![info, draggingSourceOperationMask];
-            let (op, at) = (operation(mask), location(view, info));
-            let (is_over, is_text, text_accepted) = drag_state(key);
-            if op == 0 {
+            let allowed = drag_operations_from_ns_mask(mask);
+            let (mods, at) = (current_mods(), location(view, info));
+            let (is_over, feedback_ops) = drag_feedback_state_for(key, at, mods);
+            if allowed.is_empty() {
                 if is_over { push(key, FileStep::Leave); }
-                return 0;
+                return NS_DRAG_OP_NONE;
             }
             if is_over {
-                push(key, FileStep::Move(at));
-                return if is_text && text_accepted == Some(false) { 0 } else { op };
+                let op = resolve_ns_operation_with_mods(mask, feedback_ops, mods);
+                push(key, FileStep::MoveWith { at, mods, allowed, operation: None });
+                return op;
             }
             let pb = pasteboard(info);
             let paths: Vec<PathBuf> = items(&pb).iter().map(|(_, item)| item.hover_path()).collect();
             if !paths.is_empty() {
-                push(key, FileStep::Enter(paths, Some(at)));
-                return op;
+                push(key, FileStep::EnterWith { paths, at, mods, allowed, operation: None });
+                return resolve_ns_operation_with_mods(mask, None, mods);
             }
             if has_text_item(&pb) {
-                push(key, FileStep::EnterTextWith {
-                    at, mods: crate::Mods::default(), allowed: rune_transfer::drag_out::DragOperations::COPY, operation: None,
-                });
-                return op;
+                push(key, FileStep::EnterTextWith { at, mods, allowed, operation: None });
+                return resolve_ns_operation_with_mods(mask, None, mods);
             }
-            0
+            NS_DRAG_OP_NONE
         }
     })
 }
@@ -336,24 +363,49 @@ fn contained_named<T>(what: &str, refused: T, body: impl FnOnce() -> T) -> T {
     keep_files: Arc<Mutex<Option<Receivers>>>,
     extract: impl Fn(*mut NSURL, *mut NSError) -> Option<PathBuf> + 'static,
 ) -> RcBlock<dyn Fn(*mut NSURL, *mut NSError)> {
+    make_promise_reader_with_meta(key, token, 0, at, DropMeta::default(), pending_files, keep_files, extract)
+}
+
+#[doc(hidden)] pub fn make_promise_reader_with_meta(
+    key: usize, token: u64, drag_id: u64, at: (f32, f32), meta: DropMeta,
+    pending_files: Arc<Mutex<PendingDrop>>, keep_files: Arc<Mutex<Option<Receivers>>>,
+    extract: impl Fn(*mut NSURL, *mut NSError) -> Option<PathBuf> + 'static,
+) -> RcBlock<dyn Fn(*mut NSURL, *mut NSError)> {
     let extract: Box<dyn Fn(*mut NSURL, *mut NSError) -> Option<PathBuf>> = Box::new(extract);
     RcBlock::new(move |url: *mut NSURL, error: *mut NSError| {
         contained_named("file promise reader", (), || {
             let path = extract(url, error);
-            finish_pending(key, token, at, &pending_files, &keep_files, |p| p.finish_promise(path));
+            finish_pending(key, token, drag_id, at, meta, &pending_files, &keep_files, |p| p.finish_promise(path));
         });
     })
 }
 
 /// The drop: files at once, image data copied synchronously from the live pasteboard and written
 /// off the UI thread, and file promises once their sources have written them, all in one
-/// `FileStep::Drop`.
+/// `FileStep::DropWith` (or `DropTextWith` for plain text) carrying the drop-time modifiers and
+/// allowed mask. `operation` is always `None` so Rune's runtime evaluates the live target's
+/// `DropFeedback` at the drop point instead of trusting a stale or default AppKit operation.
 unsafe fn perform_drop(key: usize, view: &NSView, info: &AnyObject) -> bool {
     autoreleasepool(|| {
         // SAFETY: AppKit invokes `-performDragOperation:` on the main thread with a live
         // `NSView` and a live `NSDraggingInfo`.
         unsafe {
-            let (at, pb) = (location(view, info), pasteboard(info));
+            let drag_id = current_drag_id(key);
+            let at = location(view, info);
+            let mods = current_mods();
+            let (is_over, feedback_ops) = drag_feedback_state_for(key, at, mods);
+            let mask: usize = msg_send![info, draggingSourceOperationMask];
+            let resolved_op = resolve_ns_operation_with_mods(mask, feedback_ops, mods);
+            if !can_prepare_drop_with_mask_and_mods(is_over, mask, feedback_ops, mods) || resolved_op == NS_DRAG_OP_NONE {
+                push(key, FileStep::Leave);
+                return false;
+            }
+            let meta = DropMeta {
+                mods,
+                allowed: drag_operations_from_ns_mask(mask),
+                operation: None,
+            };
+            let pb = pasteboard(info);
             let items = items(&pb);
             let mut entries = Vec::with_capacity(items.len());
             let mut produced = Vec::with_capacity(items.len());
@@ -374,7 +426,7 @@ unsafe fn perform_drop(key: usize, view: &NSView, info: &AnyObject) -> bool {
                 }
             }
             if promised && let Some(tok) = token(key) {
-                match receive(key, tok, &pb, entries, has_staged, at) {
+                match receive(key, tok, drag_id, &pb, entries, has_staged, at, meta) {
                     Ok(()) => { clear_over(key); return true; }
                     Err(returned) => {
                         let mut kept = returned.into_iter();
@@ -399,12 +451,14 @@ unsafe fn perform_drop(key: usize, view: &NSView, info: &AnyObject) -> bool {
             }
             if has_staged {
                 let fallback_files = plain_file_paths(&entries);
-                if let Some(tok) = token(key) && spawn_image_drop(key, tok, entries, at) {
+                if let Some(tok) = token(key) && spawn_image_drop(key, tok, drag_id, entries, at, meta) {
                     clear_over(key);
                     return true;
                 }
                 if !fallback_files.is_empty() {
-                    push(key, FileStep::Drop(fallback_files, Some(at)));
+                    push(key, FileStep::DropWith {
+                        paths: fallback_files, at, mods: meta.mods, allowed: meta.allowed, operation: meta.operation,
+                    });
                     return true;
                 }
                 push(key, FileStep::Leave);
@@ -412,17 +466,18 @@ unsafe fn perform_drop(key: usize, view: &NSView, info: &AnyObject) -> bool {
             }
             let paths = plain_file_paths(&entries);
             if paths.is_empty() {
-                if drag_state(key).2 != Some(false) && let Some(text) = text_from_pasteboard(&pb) {
+                if let Some(text) = text_from_pasteboard(&pb) {
                     push(key, FileStep::DropTextWith {
-                        text, at, mods: crate::Mods::default(),
-                        allowed: rune_transfer::drag_out::DragOperations::COPY, operation: Some(rune_transfer::drag_out::DragOperation::Copy),
+                        text, at, mods: meta.mods, allowed: meta.allowed, operation: meta.operation,
                     });
                     return true;
                 }
                 push(key, FileStep::Leave);
                 return false;
             }
-            push(key, FileStep::Drop(paths, Some(at)));
+            push(key, FileStep::DropWith {
+                paths, at, mods: meta.mods, allowed: meta.allowed, operation: meta.operation,
+            });
             true
         }
     })
@@ -430,9 +485,10 @@ unsafe fn perform_drop(key: usize, view: &NSView, info: &AnyObject) -> bool {
 
 /// Asks each promise's source to write its files into a temporary folder and, when staged images
 /// are also present, offloads their transcoding and disk writes onto a background thread. Once
-/// every asynchronous task finishes, all paths drop together at `at`.
+/// every asynchronous task finishes, all paths drop together at `at` with `meta`.
 #[doc(hidden)] pub unsafe fn receive(
-    key: usize, token: u64, pb: &NSPasteboard, entries: Vec<StagedEntry>, has_staged: bool, at: (f32, f32),
+    key: usize, token: u64, drag_id: u64, pb: &NSPasteboard, entries: Vec<StagedEntry>,
+    has_staged: bool, at: (f32, f32), meta: DropMeta,
 ) -> Result<(), Vec<StagedEntry>> {
     // SAFETY: called on the main thread with a live `NSPasteboard`; Objective-C selectors match
     // `NSPasteboard`/`NSFilePromiseReceiver`/`NSOperationQueue`, `keep` retains every receiver
@@ -458,13 +514,16 @@ unsafe fn perform_drop(key: usize, view: &NSView, info: &AnyObject) -> bool {
         let keep = Arc::new(Mutex::new(Some(Receivers { _held: receivers.clone() })));
         let destination = NSURL::file_url_with_path_is_directory(&NSString::from_str(&dir.to_string_lossy()), true);
         for receiver in &receivers {
-            let reader = make_promise_reader(key, token, at, pending.clone(), keep.clone(), |url, error| {
-                error
-                    .is_null()
-                    .then(|| url.as_ref()?.path())
-                    .flatten()
-                    .map(|p| PathBuf::from(p.to_string_utf8()))
-            });
+            let reader = make_promise_reader_with_meta(
+                key, token, drag_id, at, meta, pending.clone(), keep.clone(),
+                |url, error| {
+                    error
+                        .is_null()
+                        .then(|| url.as_ref()?.path())
+                        .flatten()
+                        .map(|p| PathBuf::from(p.to_string_utf8()))
+                },
+            );
             let _: () = msg_send![receiver, receivePromisedFilesAtDestination: destination.as_ptr(), options: opts.as_ptr(),
                 operationQueue: queue.as_ptr(), reader: reader.as_ptr()];
             // `fileNames` is populated once `receivePromisedFilesAtDestination:` is called and
@@ -481,13 +540,13 @@ unsafe fn perform_drop(key: usize, view: &NSView, info: &AnyObject) -> bool {
             let (pending_imgs, keep_imgs) = (pending.clone(), keep.clone());
             let spawned = std::thread::Builder::new().name("rune-drop-write".into()).spawn(move || {
                 let leading = materialize_entries(entries);
-                finish_pending(key, token, at, &pending_imgs, &keep_imgs, |p| p.finish_leading(leading));
+                finish_pending(key, token, drag_id, at, meta, &pending_imgs, &keep_imgs, |p| p.finish_leading(leading));
             });
             if spawned.is_err() {
-                finish_pending(key, token, at, &pending, &keep, |p| p.finish_leading(fallback_files));
+                finish_pending(key, token, drag_id, at, meta, &pending, &keep, |p| p.finish_leading(fallback_files));
             }
         }
-        finish_pending(key, token, at, &pending, &keep, PendingDrop::finish_registering);
+        finish_pending(key, token, drag_id, at, meta, &pending, &keep, PendingDrop::finish_registering);
         Ok(())
     }
 }

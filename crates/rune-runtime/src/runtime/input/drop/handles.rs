@@ -123,6 +123,7 @@ impl RuntimeCore {
             meta: DragMeta { mods, allowed, selected: operation },
             operation,
             prev_override,
+            detached: false,
         }))));
     }
 

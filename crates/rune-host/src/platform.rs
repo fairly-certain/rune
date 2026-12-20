@@ -41,6 +41,9 @@
 #[path = "platform/macos/display_link_recovery.rs"]
 #[doc(hidden)] pub mod macos_display_link_recovery;
 #[cfg(all(any(test, feature = "test-hooks"), not(target_os = "macos")))]
+#[path = "platform/macos/drop/ops.rs"]
+#[doc(hidden)] pub mod macos_drop_ops;
+#[cfg(all(any(test, feature = "test-hooks"), not(target_os = "macos")))]
 #[path = "platform/macos/launch_policy.rs"]
 #[doc(hidden)] pub mod macos_launch_policy;
 #[cfg(target_vendor = "apple")]

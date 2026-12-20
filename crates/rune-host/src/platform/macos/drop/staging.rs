@@ -547,6 +547,20 @@ impl StagedEntry {
     if paths.is_empty() { FileStep::Leave } else { FileStep::Drop(paths, Some(at)) }
 }
 
+#[doc(hidden)] pub fn drop_step_with(paths: Vec<PathBuf>, at: (f32, f32), meta: super::ops::DropMeta) -> FileStep {
+    if paths.is_empty() {
+        FileStep::Leave
+    } else {
+        FileStep::DropWith {
+            paths,
+            at,
+            mods: meta.mods,
+            allowed: meta.allowed,
+            operation: meta.operation,
+        }
+    }
+}
+
 /// Offloads staged image transcoding and snapshot/image disk writes onto a background thread, then
 /// calls `deliver` with the resulting `FileStep`.
 #[doc(hidden)] pub fn spawn_image_drop_with(
@@ -555,6 +569,18 @@ impl StagedEntry {
     std::thread::Builder::new()
         .name("rune-drop-write".into())
         .spawn(move || deliver(drop_step(materialize_entries(entries), at)))
+        .is_ok()
+}
+
+/// Variant of [`spawn_image_drop_with`] preserving captured modifiers, allowed mask, and committed
+/// operation in the delivered `FileStep::DropWith`.
+#[doc(hidden)] pub fn spawn_image_drop_with_meta(
+    entries: Vec<StagedEntry>, at: (f32, f32), meta: super::ops::DropMeta,
+    deliver: impl FnOnce(FileStep) + Send + 'static,
+) -> bool {
+    std::thread::Builder::new()
+        .name("rune-drop-write".into())
+        .spawn(move || deliver(drop_step_with(materialize_entries(entries), at, meta)))
         .is_ok()
 }
 

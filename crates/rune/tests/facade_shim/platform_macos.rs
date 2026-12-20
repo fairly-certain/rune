@@ -165,12 +165,15 @@ pub mod drop {
     };
     #[allow(unused_imports)]
     use staging::{
-        Item, PendingDrop, StagedEntry, drop_dir, drop_step, expected_promise_files, has_text_item,
-        items, materialize_entries, plain_file_paths, registered_types, spawn_image_drop_with,
-        stage_file_item, stage_image, stage_promise_fallback, text_from_pasteboard,
+        Item, PendingDrop, StagedEntry, drop_dir, drop_step, drop_step_with,
+        expected_promise_files, has_text_item, items, materialize_entries, plain_file_paths,
+        registered_types, spawn_image_drop_with, spawn_image_drop_with_meta, stage_file_item,
+        stage_image, stage_promise_fallback, text_from_pasteboard,
     };
     #[path = "macos/drop_tests.rs"]
     mod tests;
+    #[path = "macos/drop_ops_tests.rs"]
+    mod ops_tests;
     #[path = "macos/drop_inline_tests.rs"]
     mod promise_receiver_tests;
 }

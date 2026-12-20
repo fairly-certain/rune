@@ -58,6 +58,9 @@ impl DragMeta {
     #[doc(hidden)] pub operation: Option<DragOperation>,
     /// Per-target `Tx::set_drop_operation` override captured while hovering before drop.
     #[doc(hidden)] pub prev_override: Option<(String, Option<DragOperation>)>,
+    /// True for late async drop completions arriving after a newer drag entered the window:
+    /// delivers the drop without clearing the newer drag's active hover state.
+    #[doc(hidden)] pub detached: bool,
 }
 
 /// One step of a file drag over the window, queued for the next frame.
@@ -336,6 +339,22 @@ impl RuntimeCore {
             meta: DragMeta { mods, allowed, selected: operation },
             operation,
             prev_override,
+            detached: false,
+        }))));
+    }
+
+    /// Delivers a late async file drop completion without taking or clearing a newer active drag's
+    /// hover state in this window.
+    #[doc(hidden)] pub fn drop_files_detached_with(&mut self, paths: Vec<PathBuf>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: DragOperations, operation: Option<DragOperation>) {
+        let id = self.pointer.file_drag.alloc_id();
+        self.frame.queue.push(Action::Files(FileEvent::Drop(Box::new(FileDrop {
+            id,
+            content: DropContent::Paths(paths.into()),
+            at,
+            meta: DragMeta { mods, allowed, selected: operation },
+            operation,
+            prev_override: None,
+            detached: true,
         }))));
     }
 
@@ -448,10 +467,10 @@ impl RuntimeCore {
                 ran | self.notify_file_drag_leave(app, tx)
             }
             FileEvent::Drop(drop) => {
-                let FileDrop { id, content, at, meta, operation, prev_override } = *drop;
+                let FileDrop { id, content, at, meta, operation, prev_override, detached } = *drop;
                 match content {
                     DropContent::Paths(paths) => {
-                        self.run_drop_paths(app, id, paths, at, meta, operation, prev_override, tx)
+                        self.run_drop_paths(app, id, paths, at, meta, operation, prev_override, detached, tx)
                     }
                     DropContent::Handles(handles) => {
                         self.run_drop_handles(app, id, handles, at, meta, operation, prev_override, tx)
@@ -462,7 +481,7 @@ impl RuntimeCore {
                     DropContent::FilesAndText { paths, text } => {
                         let chain = self.drop_hit_chain(at);
                         if self.drop_target_in_chain(&chain, Some(app.states_ref()), &DragPayload::Paths(paths.clone())).is_some() {
-                            self.run_drop_paths(app, id, paths, at, meta, operation, prev_override, tx)
+                            self.run_drop_paths(app, id, paths, at, meta, operation, prev_override, detached, tx)
                         } else {
                             self.run_drop_text(app, id, text, at, meta, operation, prev_override, tx)
                         }
@@ -490,13 +509,15 @@ impl RuntimeCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_drop_paths(&mut self, app: &mut dyn AppDriver, id: FileDragId, paths: Rc<[PathBuf]>, at: Option<(f32, f32)>, meta: DragMeta, operation: Option<DragOperation>, prev_override: Option<(String, Option<DragOperation>)>, tx: &mut Tx) -> bool {
-        self.cancel_pending_ask();
+    fn run_drop_paths(&mut self, app: &mut dyn AppDriver, id: FileDragId, paths: Rc<[PathBuf]>, at: Option<(f32, f32)>, meta: DragMeta, operation: Option<DragOperation>, prev_override: Option<(String, Option<DragOperation>)>, detached: bool, tx: &mut Tx) -> bool {
+        if !detached {
+            self.cancel_pending_ask();
+        }
         let chain = self.drop_hit_chain(at);
         let payload = DragPayload::Paths(paths.clone());
         let target = self.drop_target_in_chain(&chain, Some(app.states_ref()), &payload);
         let base_feedback = self.evaluate_target_feedback(app.states_ref(), target.as_ref(), id, &paths, at, meta);
-        let mut ran = self.clear_drop_hover(app, tx);
+        let mut ran = if detached { false } else { self.clear_drop_hover(app, tx) };
         let (mut claimed, mut ask_armed) = (false, false);
         if let Some(Target { i, files, rejected, .. }) = target
             && let Some(drop) = self.tree.node(i).handlers.drop.as_deref().cloned()
@@ -534,6 +555,10 @@ impl RuntimeCore {
             self.pointer.file_drag.pending_drop_finishes.push((id, None));
         }
         self.pointer.file_drag.last_drop_claimed = claimed;
-        ran | self.notify_file_drag_leave(app, tx)
+        if detached {
+            ran
+        } else {
+            ran | self.notify_file_drag_leave(app, tx)
+        }
     }
 }

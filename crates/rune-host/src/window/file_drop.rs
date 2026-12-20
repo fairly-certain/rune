@@ -58,8 +58,18 @@ use rune_transfer::drag_out::{DragOperation, DragOperations};
         allowed: DragOperations,
         operation: Option<DragOperation>,
     },
-    #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "macos", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     DropWith {
+        paths: Vec<PathBuf>,
+        at: (f32, f32),
+        mods: crate::Mods,
+        allowed: DragOperations,
+        operation: Option<DragOperation>,
+    },
+    /// Late async file-drop completion arriving after a newer drag entered the window: delivered
+    /// without clearing the newer drag's runtime hover state.
+    #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "macos")), allow(dead_code))]
+    DropDetachedWith {
         paths: Vec<PathBuf>,
         at: (f32, f32),
         mods: crate::Mods,
@@ -151,6 +161,11 @@ impl FileDrop {
                 FileStep::DropWith { paths, at, mods, allowed, operation } => {
                     crate::marks::first_input("drop");
                     rt.drop_files_with(paths, Some(view_at(at)), mods, allowed, operation);
+                    true
+                }
+                FileStep::DropDetachedWith { paths, at, mods, allowed, operation } => {
+                    crate::marks::first_input("drop");
+                    rt.drop_files_detached_with(paths, Some(view_at(at)), mods, allowed, operation);
                     true
                 }
                 FileStep::DropTextWith { text, at, mods, allowed, operation } => {

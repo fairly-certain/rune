@@ -210,6 +210,9 @@ fn wayland_file_steps_drive_nested_targets_drop_move_and_drop_point() {
                     rt.core_mut().drag_files_and_text_with_selected(paths, Some(at), mods, allowed, operation);
                 }
                 FileStep::DropWith { paths, at, mods, allowed, operation } => rt.drop_files_with(paths, Some(at), mods, allowed, operation),
+                FileStep::DropDetachedWith { paths, at, mods, allowed, operation } => {
+                    rt.core_mut().drop_files_detached_with(paths, Some(at), mods, allowed, operation);
+                }
                 FileStep::DropTextWith { text, at, mods, allowed, operation } => rt.drop_text_with(text, Some(at), mods, allowed, operation),
                 FileStep::DropFilesAndTextWith { paths, text, at, mods, allowed, operation } => {
                     rt.core_mut().drop_files_and_text_with(paths, text, Some(at), mods, allowed, operation);
