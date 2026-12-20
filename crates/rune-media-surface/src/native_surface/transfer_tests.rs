@@ -555,3 +555,246 @@ fn display_p3_renders_unclamped_on_rgba16float_and_clamps_on_srgb_blend_on(gpu: 
         }
     }
 }
+
+on_each_backend!(
+    downscale_supersampling_averages_in_linear_light_and_uses_single_tap_up_to_1_5x,
+    downscale_supersampling_averages_in_linear_light_and_uses_single_tap_up_to_1_5x_on_metal,
+    downscale_supersampling_averages_in_linear_light_and_uses_single_tap_up_to_1_5x_on
+);
+fn downscale_supersampling_averages_in_linear_light_and_uses_single_tap_up_to_1_5x_on(gpu: Gpu) {
+    let mut srgb_renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
+    let mut lin_renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8UnormSrgb);
+    assert!(srgb_renderer.srgb_blend());
+    assert!(!lin_renderer.srgb_blend());
+
+    // 8x8 black/white checkerboard downscaled 2x -> 4x4 (ratio 2.0 > 1.5, multi-tap):
+    // Linear-light average is 0.5 -> sRGB ~188, NOT gamma-space average ~128.
+    let mut checker = Vec::with_capacity(8 * 8 * 4);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let v = if (x + y) % 2 == 0 { 0u8 } else { 255u8 };
+            checker.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let surface = NativeSurface::new();
+    surface
+        .push_bytes(
+            ByteFrame {
+                width: 8,
+                height: 8,
+                format: Format::Bgra,
+                color: ColorInfo::default(),
+                planes: [checker, Vec::new()],
+            },
+            1,
+        )
+        .unwrap();
+    let draws = [draw(&surface, [0.0, 0.0, 4.0, 4.0])];
+    let srgb_px = render_into(&gpu, &mut srgb_renderer, &draws, (4, 4), rune_gpu::TextureFormat::Rgba8Unorm);
+    let lin_px = render_into(&gpu, &mut lin_renderer, &draws, (4, 4), rune_gpu::TextureFormat::Rgba8UnormSrgb);
+    let want = srgb_u8(0.5);
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let sp = pixel(&srgb_px, 4, x, y);
+            let lp = pixel(&lin_px, 4, x, y);
+            assert!(
+                sp[0].abs_diff(want) <= 2 && sp[1].abs_diff(want) <= 2 && sp[2].abs_diff(want) <= 2,
+                "srgb_blend downscale must average in linear light (~{want}) at ({x}, {y}), got {sp:?}"
+            );
+            assert!(
+                lp[0].abs_diff(want) <= 2 && lp[1].abs_diff(want) <= 2 && lp[2].abs_diff(want) <= 2,
+                "linear downscale mismatch (~{want}) at ({x}, {y}), got {lp:?}"
+            );
+            assert_eq!(sp[3], 255);
+            assert_eq!(lp[3], 255);
+        }
+    }
+
+    // Threshold tap selection on high-contrast alternating vertical stripes (0 / 255).
+    let make_stripes = |w: u32, h: u32| {
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                let v = if x % 2 == 0 { 0u8 } else { 255u8 };
+                px.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        ByteFrame {
+            width: w,
+            height: h,
+            format: Format::Bgra,
+            color: ColorInfo::default(),
+            planes: [px, Vec::new()],
+        }
+    };
+
+    // Ratio 1.5x (6x4 -> 4x4): single-tap hardware bilinear.
+    // At x = 0 (buffer x = 0.75 = 75% texel 0 + 25% texel 1), single-tap bilinear produces ~64
+    // whereas 2-tap linear-light supersampling would average 0.0 and srgb_decode(0.625) -> ~116.
+    surface.push_bytes(make_stripes(6, 4), 2).unwrap();
+    let mild_draws = [draw(&surface, [0.0, 0.0, 4.0, 4.0])];
+    let mild_srgb = render_into(&gpu, &mut srgb_renderer, &mild_draws, (4, 4), rune_gpu::TextureFormat::Rgba8Unorm);
+    let mild_lin = render_into(&gpu, &mut lin_renderer, &mild_draws, (4, 4), rune_gpu::TextureFormat::Rgba8UnormSrgb);
+    for (label, buf) in [("srgb_blend", &mild_srgb), ("linear", &mild_lin)] {
+        let p = pixel(buf, 4, 0, 1);
+        assert!(
+            p[0].abs_diff(64) <= 3 && p[1].abs_diff(64) <= 3 && p[2].abs_diff(64) <= 3 && p[3] == 255,
+            "1.5x shrink ({label}) must stay single-tap bilinear (~64, not ~116), got {p:?}"
+        );
+    }
+
+    // Ratio 1.6x (8x4 -> 5x4): crosses > 1.5x into 2-tap linear-light supersampling.
+    // At x = 2 (buffer x = 4.0, midpoint of texel 3=255 and texel 4=0), 1-tap bilinear gives ~128
+    // whereas 2-tap linear-light averages srgb_decode(0.9) and srgb_decode(0.1) -> ~170.
+    surface.push_bytes(make_stripes(8, 4), 3).unwrap();
+    let super_draws = [draw(&surface, [0.0, 0.0, 5.0, 4.0])];
+    let super_srgb = render_into(&gpu, &mut srgb_renderer, &super_draws, (5, 4), rune_gpu::TextureFormat::Rgba8Unorm);
+    let super_lin = render_into(&gpu, &mut lin_renderer, &super_draws, (5, 4), rune_gpu::TextureFormat::Rgba8UnormSrgb);
+    for (label, buf) in [("srgb_blend", &super_srgb), ("linear", &super_lin)] {
+        let p = pixel(buf, 5, 2, 1);
+        assert!(
+            p[0].abs_diff(170) <= 4 && p[1].abs_diff(170) <= 4 && p[2].abs_diff(170) <= 4 && p[3] == 255,
+            "1.6x shrink ({label}) must use 2-tap linear supersampling (~170, not ~128), got {p:?}"
+        );
+    }
+
+    // Asymmetric crop + 90° rotation: 16x16 frame with bright red outside crop (4, 2, 8, 4) and
+    // black/white checkerboard inside. Rotated 90° CW -> display 4x8, drawn 2x4 (ratio 2x per axis).
+    let mut cropped = Vec::with_capacity(16 * 16 * 4);
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            let inside = (4..12).contains(&x) && (2..6).contains(&y);
+            if inside {
+                let v = if (x + y) % 2 == 0 { 0u8 } else { 255u8 };
+                cropped.extend_from_slice(&[v, v, v, 255]);
+            } else {
+                // BGRA red to catch any crop-clamp or rotated-axis bleed immediately.
+                cropped.extend_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+    }
+    let vf = crate::frame::VideoFrame::builder_from_bytes(
+        ByteFrame {
+            width: 16,
+            height: 16,
+            format: Format::Bgra,
+            color: ColorInfo::default(),
+            planes: [cropped, Vec::new()],
+        },
+        4,
+    )
+    .unwrap()
+    .crop(crate::frame::CropRect::new(4, 2, 8, 4))
+    .unwrap()
+    .rotation(crate::frame::Rotation::Deg90)
+    .build();
+    surface.push_video_frame(&vf);
+    let rot_draws = [draw(&surface, [0.0, 0.0, 2.0, 4.0])];
+    let rot_srgb = render_into(&gpu, &mut srgb_renderer, &rot_draws, (2, 4), rune_gpu::TextureFormat::Rgba8Unorm);
+    for y in 0..4u32 {
+        for x in 0..2u32 {
+            let p = pixel(&rot_srgb, 2, x, y);
+            assert!(
+                p[0].abs_diff(want) <= 3
+                    && p[1].abs_diff(want) <= 3
+                    && p[2].abs_diff(want) <= 3
+                    && p[0].abs_diff(p[1]) <= 1
+                    && p[0].abs_diff(p[2]) <= 1
+                    && p[3] == 255,
+                "rotated asymmetric crop downscale mismatch (~{want}, neutral) at ({x}, {y}): {p:?}"
+            );
+        }
+    }
+
+    // Partial-alpha checkerboard (8x8 -> 4x4): opaque black vs 50%-alpha white.
+    // Premultiplied linear average: rgb = 0.5 * 128/255 ≈ 0.251, a = 0.5 * (1 + 128/255) ≈ 0.751.
+    // Linear target stores srgb_u8(0.251) ≈ 137; srgb_blend encodes straight (0.251 / 0.751) * 0.751 ≈ 117.
+    let mut alpha_checker = Vec::with_capacity(8 * 8 * 4);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            if (x + y) % 2 == 0 {
+                alpha_checker.extend_from_slice(&[0, 0, 0, 255]);
+            } else {
+                alpha_checker.extend_from_slice(&[255, 255, 255, 128]);
+            }
+        }
+    }
+    surface
+        .push_bytes(
+            ByteFrame {
+                width: 8,
+                height: 8,
+                format: Format::Bgra,
+                color: ColorInfo::default(),
+                planes: [alpha_checker, Vec::new()],
+            },
+            5,
+        )
+        .unwrap();
+    let alpha_draws = [draw(&surface, [0.0, 0.0, 4.0, 4.0])];
+    let alpha_srgb = render_into(&gpu, &mut srgb_renderer, &alpha_draws, (4, 4), rune_gpu::TextureFormat::Rgba8Unorm);
+    let alpha_lin = render_into(&gpu, &mut lin_renderer, &alpha_draws, (4, 4), rune_gpu::TextureFormat::Rgba8UnormSrgb);
+    let a_lin = 0.5 * (1.0 + 128.0 / 255.0);
+    let rgb_lin = 0.5 * (128.0 / 255.0);
+    let want_lin_rgb = srgb_u8(rgb_lin);
+    let want_srgb_rgb = (srgb_u8(rgb_lin / a_lin) as f32 * a_lin).round() as u8;
+    let want_a = (a_lin * 255.0).round() as u8;
+    let pa_srgb = pixel(&alpha_srgb, 4, 1, 1);
+    let pa_lin = pixel(&alpha_lin, 4, 1, 1);
+    assert!(
+        pa_srgb[0].abs_diff(want_srgb_rgb) <= 3 && pa_srgb[3].abs_diff(want_a) <= 2,
+        "partial-alpha srgb_blend mismatch (want rgb~{want_srgb_rgb}, a~{want_a}): {pa_srgb:?}"
+    );
+    assert!(
+        pa_lin[0].abs_diff(want_lin_rgb) <= 3 && pa_lin[3].abs_diff(want_a) <= 2,
+        "partial-alpha linear mismatch (want rgb~{want_lin_rgb}, a~{want_a}): {pa_lin:?}"
+    );
+
+    // HDR downscale (Rgba16Float linear, 8x8 -> 4x4): EDR values > 1.0 must average without clamping.
+    let f32_to_f16 = |v: f32| -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32;
+        let mant = bits & 0x007f_ffff;
+        let unbiased = exp - 127 + 15;
+        if exp == 0 || unbiased <= 0 {
+            return sign;
+        }
+        if exp == 0xff || unbiased >= 31 {
+            return sign | 0x7c00;
+        }
+        sign | ((unbiased as u16) << 10) | ((mant >> 13) as u16)
+    };
+    let mut hdr_checker = Vec::with_capacity(8 * 8 * 8);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let rgba = if (x + y) % 2 == 0 { [0.0f32, 0.0, 0.0, 1.0] } else { [4.0, 2.0, 1.0, 1.0] };
+            for ch in rgba {
+                hdr_checker.extend_from_slice(&f32_to_f16(ch).to_le_bytes());
+            }
+        }
+    }
+    surface
+        .push_bytes(
+            ByteFrame {
+                width: 8,
+                height: 8,
+                format: Format::Rgba16Float,
+                color: ColorInfo { transfer: Transfer::Linear, ..ColorInfo::default() },
+                planes: [hdr_checker, Vec::new()],
+            },
+            6,
+        )
+        .unwrap();
+    let mut hdr_renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
+    let hdr_draws = [draw(&surface, [0.0, 0.0, 4.0, 4.0])];
+    let hdr_px = render_into(&gpu, &mut hdr_renderer, &hdr_draws, (4, 4), rune_gpu::TextureFormat::Rgba16Float);
+    let hp = pixel_f16(&hdr_px, 4, 1, 1);
+    assert!(
+        (hp[0] - 2.0).abs() <= 0.05
+            && (hp[1] - 1.0).abs() <= 0.05
+            && (hp[2] - 0.5).abs() <= 0.05
+            && (hp[3] - 1.0).abs() <= 0.02,
+        "HDR linear downscale must preserve EDR > 1.0 (~[2.0, 1.0, 0.5, 1.0]), got {hp:?}"
+    );
+}

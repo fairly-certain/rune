@@ -240,8 +240,8 @@ impl SurfaceRenderer {
             // Release an unsubmitted preparation before acquiring its replacement. Submitted
             // slots stay leased by their completion callbacks, including the deferred resolve.
             self.queries = None;
-            // GPU times only for a surface someone watches: resolving them costs a submission a frame.
-            if draws.iter().any(|d| d.surface.observed()) {
+            // GPU times only for a surface requesting them (`set_observer`): resolving them costs a submission a frame.
+            if draws.iter().any(|d| d.surface.wants_gpu_timestamps()) {
                 self.queries = self.timing_pool.as_ref().and_then(TimingPool::take);
             }
         }

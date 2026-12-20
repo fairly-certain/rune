@@ -507,6 +507,9 @@ pub(crate) struct Importer {
     native: bool,
     pending_wake: std::sync::atomic::AtomicBool,
     evicted: Vec<release::ReleaseProbe>,
+    /// Set by `PlaneOwner::drop` after releasing its `CVMetalTexture` (and on partial import
+    /// failure) so `flush()` calls `CVMetalTextureCacheFlush(0)` only after textures retire.
+    retired_dirty: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     pub(super) live_planes: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -518,6 +521,7 @@ struct PlaneOwner {
     // `on_release` callback is attached) before `_buffer` drops and invokes `on_release`.
     texture: Option<CFRetained<CVMetalTexture>>,
     cache: Option<CFRetained<CVMetalTextureCache>>,
+    retired_dirty: Arc<std::sync::atomic::AtomicBool>,
     _buffer: PixelBuffer,
     #[cfg(test)]
     live_planes: Arc<std::sync::atomic::AtomicUsize>,
@@ -541,6 +545,7 @@ impl Drop for PlaneOwner {
         } else {
             drop(texture);
         }
+        self.retired_dirty.store(true, Ordering::Release);
         #[cfg(test)]
         self.live_planes.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -567,6 +572,7 @@ impl Importer {
                 native,
                 pending_wake: std::sync::atomic::AtomicBool::new(false),
                 evicted: Vec::new(),
+                retired_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 #[cfg(test)]
                 live_planes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             })
@@ -586,10 +592,13 @@ impl Importer {
             self.evicted.push(p);
         }
     }
-    /// Flushes retired CoreVideo textures and reports whether any evicted `PixelBuffer` release
-    /// callback is still awaiting GPU completion.
+    /// Flushes retired CoreVideo textures strictly after any `PlaneOwner` drops its
+    /// `CVMetalTexture` (or a partial import fails), and independently drains evicted
+    /// `PixelBuffer` release probes to report whether any release callback is still pending.
     pub fn flush(&mut self) -> bool {
-        self.cache.flush(0);
+        if self.retired_dirty.swap(false, Ordering::AcqRel) {
+            self.cache.flush(0);
+        }
         self.evicted.drain(..).any(|p| p.is_pending())
     }
     pub fn import(
@@ -629,11 +638,19 @@ impl Importer {
                     "CVMetalTextureCacheCreateTextureFromImage (buffer must be IOSurface-backed): CoreVideo status {status}"
                 )
             })?;
-            let owned = cv.texture().ok_or("null MTLTexture")?;
+            let owned = match cv.texture() {
+                Some(owned) => owned,
+                None => {
+                    drop(cv);
+                    self.retired_dirty.store(true, Ordering::Release);
+                    return Err("null MTLTexture".into());
+                }
+            };
             let (cv, texture) = owned.into_parts();
             let owner = PlaneOwner {
                 texture: Some(cv),
                 cache: buffer.has_release().then(|| self.cache.clone()),
+                retired_dirty: self.retired_dirty.clone(),
                 _buffer: buffer.clone(),
                 #[cfg(test)]
                 live_planes: self.live_planes.clone(),

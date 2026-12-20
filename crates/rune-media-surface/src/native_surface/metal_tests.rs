@@ -30,6 +30,12 @@ fn video_metallib_archives_and_table_are_valid_and_sorted() {
         1,
         "expected 1 precompiled rune-media-surface video shader"
     );
+    let wgsl_hash = rune_core::blake3::hash(include_str!("video.wgsl").as_bytes()).to_hex();
+    assert_eq!(
+        metal::table::SOURCES[0],
+        &wgsl_hash.as_str()[..32],
+        "precompiled Metal video shader hash is stale against video.wgsl; rerun scripts/precompile-metal-shaders.sh on macOS"
+    );
     assert_eq!(
         metal::table::FUNCTIONS.len(),
         2,

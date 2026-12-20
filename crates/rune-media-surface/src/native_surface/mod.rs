@@ -162,8 +162,9 @@ fn next_revision() -> u64 {
 /// GPU start/end are render-pass timestamp-query seconds on the GPU clock, not `Instant`
 /// or display time. Their difference is GPU duration; the epoch is backend-specific.
 /// GPU times are absent when unsupported, overridden by caller timing, all timing slots are
-/// in flight, or no drawn surface has an observer (`set_observer`). CPU submission/completion
-/// notifications are still delivered.
+/// in flight, or no drawn surface requests GPU timestamps (`set_observer`; see
+/// `NativeSurface::set_completion_observer`). CPU submission/completion notifications are still
+/// delivered.
 #[derive(Clone, Debug)]
 pub struct FrameTiming {
     pub frame_id: u64,
@@ -183,6 +184,7 @@ struct State {
     revision: u64,
     waker: Option<rune_core::Waker>,
     observer: Option<FrameObserver>,
+    observer_wants_gpu_timestamps: bool,
     timing: Option<FrameTiming>,
     submitted: u64,
     completed: u64,
@@ -201,6 +203,7 @@ impl Default for State {
             revision: next_revision(),
             waker: None,
             observer: None,
+            observer_wants_gpu_timestamps: false,
             timing: None,
             submitted: 0,
             completed: 0,
@@ -259,14 +262,42 @@ impl NativeSurface {
     }
 
     pub fn set_observer(&self, observer: FrameObserver) {
-        let old = self.state().observer.replace(observer);
+        let old = {
+            let mut s = self.state();
+            s.observer_wants_gpu_timestamps = true;
+            s.observer.replace(observer)
+        };
         drop(old);
     }
 
-    /// Whether an observer listens: only then does a draw read GPU times.
+    /// Installs an observer notified on CPU submission and GPU completion without requesting
+    /// hardware render-pass timestamp queries (avoiding the extra resolve/readback submission).
+    ///
+    /// GPU timestamp queries are scoped per render pass: if another drawn surface in the same
+    /// pass requests them via [`Self::set_observer`], this surface's completion notification may
+    /// still carry populated GPU timestamps. Replacing an observer mid-flight delivers completion
+    /// notifications for already-submitted draws to whichever observer is installed when the GPU
+    /// reports completion.
+    pub fn set_completion_observer(&self, observer: FrameObserver) {
+        let old = {
+            let mut s = self.state();
+            s.observer_wants_gpu_timestamps = false;
+            s.observer.replace(observer)
+        };
+        drop(old);
+    }
+
+    /// Whether an observer listens (via `set_observer` or `set_completion_observer`).
     #[doc(hidden)]
     pub fn observed(&self) -> bool {
         self.state().observer.is_some()
+    }
+
+    /// Whether an observer requested hardware GPU render-pass timestamps (`set_observer`).
+    #[doc(hidden)]
+    pub fn wants_gpu_timestamps(&self) -> bool {
+        let s = self.state();
+        s.observer.is_some() && s.observer_wants_gpu_timestamps
     }
 
     pub fn timing(&self) -> Option<FrameTiming> {

@@ -135,37 +135,42 @@ fn apply_gamut(c: vec3<f32>, color_flags: u32) -> vec3<f32> {
     if (color_flags & 2u) != 0u { return p3_to_srgb_linear(c); }
     return c;
 }
-fn linear(v: vec3<f32>, color_flags: u32) -> vec3<f32> {
-    let mode = u32(max(u.color.z, 0.0) + 0.5);
-    if mode == 2u && (color_flags & 10u) == 0u {
-        return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
-    }
-    var lin: vec3<f32>;
+fn linear_src(v: vec3<f32>, color_flags: u32, mode: u32) -> vec3<f32> {
     if mode == 4u || mode == 5u {
         // Transfer::Linear: keep negative wide-gamut and > 1.0 EDR channels unclamped on linear targets.
-        lin = v;
-    } else {
-        let x = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
-        if mode == 6u || mode == 7u {
-            lin = tone_map_bt2390(pq_eotf_edr(x));
-        } else if mode == 8u || mode == 9u {
-            lin = tone_map_bt2390(hlg_eotf_edr(x, color_flags));
-        } else if mode == 0u || mode == 2u {
-            lin = srgb_decode(x);
+        return v;
+    }
+    let x = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+    if mode == 6u || mode == 7u {
+        return tone_map_bt2390(pq_eotf_edr(x));
+    } else if mode == 8u || mode == 9u {
+        return tone_map_bt2390(hlg_eotf_edr(x, color_flags));
+    } else if mode == 0u || mode == 2u {
+        return srgb_decode(x);
+    }
+    return bt709_decode(x);
+}
+fn finish_color(col: vec4<f32>, color_flags: u32, srgb_blend: bool) -> vec4<f32> {
+    var rgb = apply_gamut(col.rgb, color_flags);
+    if srgb_blend {
+        if col.a <= 0.0 {
+            rgb = vec3<f32>(0.0);
+        } else if col.a == 1.0 {
+            rgb = srgb_encode(rgb);
         } else {
-            lin = bt709_decode(x);
+            rgb = srgb_encode(rgb / col.a) * col.a;
         }
     }
-    lin = apply_gamut(lin, color_flags);
-    if mode == 2u || mode == 3u || mode == 5u || mode == 7u || mode == 9u {
-        return srgb_encode(lin);
-    }
-    return lin;
+    return vec4<f32>(rgb, col.a);
 }
-fn convert(a: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
-    let color_flags = u32(max(u.color.y, 0.0) + 0.5);
+fn convert(a: vec4<f32>, uv: vec2<f32>, color_flags: u32, mode: u32, passthrough: bool) -> vec4<f32> {
     let fmt = u32(max(u.color.x, 0.0) + 0.5);
-    if fmt == 0u { return vec4<f32>(linear(a.rgb, color_flags) * a.a, a.a); }
+    if fmt == 0u {
+        if passthrough {
+            return vec4<f32>(clamp(a.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a.a, a.a);
+        }
+        return vec4<f32>(linear_src(a.rgb, color_flags, mode) * a.a, a.a);
+    }
     var y = a.r;
     var c: vec2<f32>;
     if fmt == 1u {
@@ -193,10 +198,19 @@ fn convert(a: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
     let r = y + 2.0 * (1.0 - kr) * c.y;
     let b = y + 2.0 * (1.0 - kb) * c.x;
     let g = (y - kr * r - kb * b) / (1.0 - kr - kb);
-    return vec4<f32>(linear(vec3<f32>(r, g, b), color_flags), 1.0);
+    if passthrough {
+        return vec4<f32>(clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    }
+    return vec4<f32>(linear_src(vec3<f32>(r, g, b), color_flags, mode), 1.0);
 }
-fn sample_linear(uv: vec2<f32>) -> vec4<f32> {
-    return convert(textureSampleLevel(plane0, filtering, uv, 0.0), textureSampleLevel(plane1, filtering, uv, 0.0).rg);
+fn sample_linear(uv: vec2<f32>, color_flags: u32, mode: u32, passthrough: bool) -> vec4<f32> {
+    return convert(
+        textureSampleLevel(plane0, filtering, uv, 0.0),
+        textureSampleLevel(plane1, filtering, uv, 0.0).rg,
+        color_flags,
+        mode,
+        passthrough,
+    );
 }
 // Apple's continuous corner (crates/rune/src/shaders/clip.wgsl `sd_continuous` / `sd_rounded`).
 const CONTINUOUS_K: f32 = 1.52866483;
@@ -267,13 +281,20 @@ fn ramp(d: f32, width: f32) -> f32 {
     let coded = vec2<f32>(textureDimensions(plane0));
     let crop_origin = u.crop.xy;
     let crop_size = u.crop.zw;
+    let color_flags = u32(max(u.color.y, 0.0) + 0.5);
+    let mode = u32(max(u.color.z, 0.0) + 0.5);
+    let srgb_blend = mode == 2u || mode == 3u || mode == 5u || mode == 7u || mode == 9u;
+    let passthrough_ok = mode == 2u && (color_flags & 10u) == 0u;
     var col: vec4<f32>;
     if u.sampling.x > 0.5 {
         // Integer device-pixel origin + pixel-centre positions: no interpolation, even at Retina 2x.
         let lo = vec2<i32>(crop_origin);
         let hi = vec2<i32>(crop_origin + crop_size) - vec2<i32>(1);
         let texel = clamp(vec2<i32>(floor(buffer)) + lo, lo, hi);
-        col = convert(textureLoad(plane0, texel, 0), textureLoad(plane1, texel / 2, 0).rg);
+        col = convert(textureLoad(plane0, texel, 0), textureLoad(plane1, texel / 2, 0).rg, color_flags, mode, passthrough_ok);
+        if !passthrough_ok {
+            col = finish_color(col, color_flags, srgb_blend);
+        }
     } else {
         let uv_crop = buffer / size;
         let uv = (crop_origin + uv_crop * crop_size) / coded;
@@ -281,20 +302,30 @@ fn ramp(d: f32, width: f32) -> f32 {
         let uv_hi = (crop_origin + max(crop_size - vec2<f32>(0.5), vec2<f32>(0.5))) / coded;
         let uv_scale = crop_size / coded;
         let ratio = u.sampling.yz / size;
-        // Bounded area supersampling for large shrink ratios (up to 8x8 bilinear taps).
-        // Convert each sample before accumulating so filtering is in linear light.
-        let taps = vec2<i32>(clamp(ceil(ratio), vec2<f32>(1.0), vec2<f32>(8.0)));
-        col = vec4<f32>(0.0);
-        for (var y = 0; y < taps.y; y++) { for (var x = 0; x < taps.x; x++) {
-            let offset = ((vec2<f32>(f32(x)+0.5, f32(y)+0.5) / vec2<f32>(taps) - 0.5) / size) * uv_scale;
-            col += sample_linear(clamp(uv + offset, uv_lo, uv_hi));
-        }}
-        col /= f32(taps.x * taps.y);
+        // Hardware bilinear handles mild shrink ratios (<= 1.5x per axis) in a single tap.
+        // Bounded area supersampling applies above 1.5x (up to 8x8 bilinear taps) in linear light;
+        // gamut matrix and sRGB encode run once outside the loop.
+        let taps = select(
+            vec2<i32>(1),
+            vec2<i32>(clamp(ceil(ratio), vec2<f32>(1.0), vec2<f32>(8.0))),
+            ratio > vec2<f32>(1.5),
+        );
+        if taps.x == 1 && taps.y == 1 {
+            col = sample_linear(clamp(uv, uv_lo, uv_hi), color_flags, mode, passthrough_ok);
+            if !passthrough_ok {
+                col = finish_color(col, color_flags, srgb_blend);
+            }
+        } else {
+            col = vec4<f32>(0.0);
+            for (var y = 0; y < taps.y; y++) { for (var x = 0; x < taps.x; x++) {
+                let offset = ((vec2<f32>(f32(x)+0.5, f32(y)+0.5) / vec2<f32>(taps) - 0.5) / size) * uv_scale;
+                col += sample_linear(clamp(uv + offset, uv_lo, uv_hi), color_flags, mode, false);
+            }}
+            col /= f32(taps.x * taps.y);
+            col = finish_color(col, color_flags, srgb_blend);
+        }
     }
-    let color_flags = u32(max(u.color.y, 0.0) + 0.5);
     if (color_flags & 64u) != 0u {
-        let mode = u32(max(u.color.z, 0.0) + 0.5);
-        let srgb_blend = mode == 2u || mode == 3u || mode == 5u || mode == 7u || mode == 9u;
         if srgb_blend {
             col = vec4<f32>(max(vec3<f32>(col.a) - col.rgb, vec3<f32>(0.0)), col.a);
         } else if col.a > 0.0 {

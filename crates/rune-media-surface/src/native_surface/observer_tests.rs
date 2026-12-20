@@ -62,3 +62,36 @@ fn synthetic_clamps_zero_odd_and_oversized_dimensions_without_panicking_or_overf
     assert_eq!(wide.planes[1].len(), 16_384);
     surface.push_bytes(wide, 3).unwrap();
 }
+
+#[test]
+fn completion_observer_sets_observed_without_requesting_gpu_timestamps() {
+    let surface = NativeSurface::new();
+    assert!(!surface.observed());
+    assert!(!surface.wants_gpu_timestamps());
+
+    surface.set_completion_observer(Arc::new(|_| {}));
+    assert!(surface.observed());
+    assert!(!surface.wants_gpu_timestamps());
+
+    // Switching to set_observer enables GPU timestamps; switching back disables them.
+    surface.set_observer(Arc::new(|_| {}));
+    assert!(surface.observed());
+    assert!(surface.wants_gpu_timestamps());
+
+    surface.set_completion_observer(Arc::new(|_| {}));
+    assert!(surface.observed());
+    assert!(!surface.wants_gpu_timestamps());
+
+    // Replacing a completion observer drops the old callback outside the surface lock.
+    struct DropProbe(NativeSurface, Arc<Mutex<bool>>);
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            *self.1.lock().unwrap() = self.0.0.try_lock().is_ok();
+        }
+    }
+    let unlocked = Arc::new(Mutex::new(false));
+    let probe = DropProbe(surface.clone(), unlocked.clone());
+    surface.set_completion_observer(Arc::new(move |_| { let _ = &probe; }));
+    surface.set_completion_observer(Arc::new(|_| {}));
+    assert!(*unlocked.lock().unwrap(), "replaced completion observer dropped under lock");
+}
