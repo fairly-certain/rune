@@ -55,6 +55,20 @@ impl CompletionWake {
         self.wake_inner(false);
     }
 
+    /// Wakes an actively polling worker (e.g. from Metal's `addCompletedHandler:`) so it exits
+    /// any backoff sleep immediately without cancelling `exit_when_idle` or waking an `Idle`
+    /// worker on unrelated GPU submissions.
+    pub(crate) fn wake_if_active(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stop_requested {
+            return;
+        }
+        if matches!(state.signal, Signal::Polling { rewake: false }) {
+            state.signal = Signal::Polling { rewake: true };
+            self.shared.condvar.notify_one();
+        }
+    }
+
     fn wake_inner(&self, clear_exit: bool) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.stop_requested {
@@ -103,6 +117,19 @@ impl CompletionWake {
     pub(crate) fn wait_stopped(&self) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         while state.signal != Signal::Stopped {
+            state = self
+                .shared
+                .condvar
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Waits until the worker has parked in `Signal::Idle` (or stopped).
+    #[cfg(test)]
+    pub(crate) fn wait_idle(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !matches!(state.signal, Signal::Idle | Signal::Stopped) {
             state = self
                 .shared
                 .condvar
@@ -209,25 +236,51 @@ pub(crate) struct CompletionWorker {
     worker_tid: Option<ThreadId>,
 }
 
+#[cfg(test)]
+type BackoffHook = Box<dyn FnMut(Duration) -> Duration + Send>;
+
 impl CompletionWorker {
     /// Polls `device` after each wakeup, and submits the resolves a surface configure kept
     /// back (`Parked`) once it may: while one is still parked the device counts as busy, so the
     /// worker comes back for it instead of going idle.
     pub(crate) fn spawn(device: rune_gpu::Device, resolves: Arc<Parked<Resolve>>) -> Self {
-        Self::spawn_with(move || {
-            let submitted = resolves.submit();
-            let status = rune_gpu::health::poll(&device, rune_gpu::PollType::Poll)?;
-            Ok(if submitted {
-                status
-            } else {
-                rune_gpu::PollStatus::Poll
-            })
-        })
+        let shared = Arc::new(Shared {
+            state: Mutex::new(WorkerState {
+                signal: Signal::Idle,
+                exit_when_idle: false,
+                stop_requested: false,
+            }),
+            condvar: Condvar::new(),
+        });
+        // Register synchronously before spawning so any `commit_pending` immediately after
+        // `CompletionSlot::wake()` (e.g. `Queue::present`) already observes the listener.
+        let wake_cb: Arc<dyn Fn() + Send + Sync> = {
+            let wake = CompletionWake {
+                shared: shared.clone(),
+            };
+            Arc::new(move || wake.wake_if_active())
+        };
+        let wake_guard = rune_gpu::register_completion_wake(&device, wake_cb);
+        Self::spawn_with_shared(
+            shared,
+            wake_guard,
+            move || {
+                let submitted = resolves.submit();
+                let status = rune_gpu::health::poll(&device, rune_gpu::PollType::Poll)?;
+                Ok(if submitted {
+                    status
+                } else {
+                    rune_gpu::PollStatus::Poll
+                })
+            },
+            #[cfg(test)]
+            None,
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn spawn_with(
-        #[allow(unused_mut)]
-        mut poll: impl FnMut() -> Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>
+        poll: impl FnMut() -> Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>
         + Send
         + 'static,
     ) -> Self {
@@ -239,16 +292,53 @@ impl CompletionWorker {
             }),
             condvar: Condvar::new(),
         });
+        Self::spawn_with_shared(shared, None, poll, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_with_backoff(
+        poll: impl FnMut() -> Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>
+        + Send
+        + 'static,
+        on_backoff: impl FnMut(Duration) -> Duration + Send + 'static,
+    ) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(WorkerState {
+                signal: Signal::Idle,
+                exit_when_idle: false,
+                stop_requested: false,
+            }),
+            condvar: Condvar::new(),
+        });
+        Self::spawn_with_shared(shared, None, poll, Some(Box::new(on_backoff)))
+    }
+
+    fn spawn_with_shared(
+        shared: Arc<Shared>,
+        wake_guard: Option<rune_gpu::CompletionWakeGuard>,
+        #[allow(unused_mut)]
+        mut poll: impl FnMut() -> Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>
+        + Send
+        + 'static,
+        #[cfg(test)] on_backoff: Option<BackoffHook>,
+    ) -> Self {
         let worker_shared = shared.clone();
         let spawned = std::thread::Builder::new()
             .name("rune-video-completion".into())
             .spawn(move || {
-                // Declared first so `poll` (and the `rune_gpu::Device` it owns) drops before
-                // `ExitGuard::drop` transitions to `Stopped` and notifies waiters, on both
-                // normal exit and panic unwind.
+                // Declared first so `_wake_guard` unregisters and `poll` (with its
+                // `rune_gpu::Device`) drops before `ExitGuard::drop` transitions to `Stopped`
+                // and notifies waiters, on both normal exit and panic unwind.
                 let _exit = ExitGuard(worker_shared.clone());
                 let mut poll = poll;
-                run_loop(&worker_shared, &mut poll);
+                let _wake_guard = wake_guard;
+                run_loop(
+                    &worker_shared,
+                    &mut poll,
+                    #[cfg(test)]
+                    on_backoff,
+                );
+                drop(_wake_guard);
                 drop(poll);
             });
         Self::from_spawn_result(shared, spawned)
@@ -328,6 +418,34 @@ impl CompletionWorker {
             }
             Signal::Stopped => false,
         }
+    }
+
+    /// Ensures the worker is live and cancels any pending `exit_when_idle` WITHOUT waking an
+    /// `Idle` worker or forcing a rewake. Returns `false` if shutdown was requested or the thread
+    /// has already stopped.
+    pub(crate) fn try_prepare(&self) -> bool {
+        let mut state = self
+            .wake
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.stop_requested || state.signal == Signal::Stopped {
+            return false;
+        }
+        state.exit_when_idle = false;
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.wake
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .signal
+            == Signal::Idle
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -466,6 +584,25 @@ pub(crate) struct CompletionSlot {
     worker: Mutex<Option<CompletionWorker>>,
 }
 
+pub(crate) fn prepare_slot(
+    worker: &Mutex<Option<CompletionWorker>>,
+    spawn: impl FnOnce() -> CompletionWorker,
+) {
+    let dead = {
+        let mut slot = worker.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_ref()
+            && existing.try_prepare()
+        {
+            return;
+        }
+        let prev = slot.take();
+        let next = spawn();
+        *slot = Some(next);
+        prev
+    };
+    drop(dead);
+}
+
 impl CompletionSlot {
     pub(crate) fn new(device: rune_gpu::Device, resolves: Arc<Parked<Resolve>>) -> Self {
         Self {
@@ -473,6 +610,16 @@ impl CompletionSlot {
             resolves,
             worker: Mutex::new(None),
         }
+    }
+
+    /// Ensures a live, completion-wake-registered worker exists and cancels any pending
+    /// `exit_when_idle` WITHOUT waking it into `Signal::Pending`. Call immediately before
+    /// `Queue::submit` so Metal's `commit_pending` always observes the listener on the very first
+    /// submission and after idle retirement.
+    pub(crate) fn prepare(&self) {
+        prepare_slot(&self.worker, || {
+            CompletionWorker::spawn(self.device.clone(), self.resolves.clone())
+        });
     }
 
     pub(crate) fn wake(&self) {
@@ -550,6 +697,15 @@ impl CompletionSlot {
             .is_some_and(|w| !w.is_stopped())
     }
 
+    #[cfg(all(test, target_vendor = "apple", feature = "metal-backend"))]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(CompletionWorker::is_idle)
+    }
+
     #[cfg(test)]
     pub(crate) fn wait_polling(&self) {
         let shared = {
@@ -623,6 +779,7 @@ pub(crate) fn step_backoff(state: &mut BackoffState, event: BackoffEvent) -> Bac
 fn run_loop(
     shared: &Shared,
     poll: &mut impl FnMut() -> Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>,
+    #[cfg(test)] mut on_backoff: Option<BackoffHook>,
 ) {
     // Nonblocking poll releases wgpu's snatch lock before sleeping. A fence wait here
     // would keep that read lock and serialize queue.present's write lock behind GPU work.
@@ -669,6 +826,8 @@ fn run_loop(
                                 return;
                             }
                             state.signal = Signal::Idle;
+                            #[cfg(test)]
+                            shared.condvar.notify_all();
                             break;
                         }
                         Signal::Idle | Signal::Pending | Signal::Stopped => unreachable!(),
@@ -693,6 +852,11 @@ fn run_loop(
                         step_backoff(&mut backoff, BackoffEvent::BusyPoll)
                     else {
                         unreachable!()
+                    };
+                    #[cfg(test)]
+                    let wait_for = match on_backoff.as_mut() {
+                        Some(hook) => hook(wait_for),
+                        None => wait_for,
                     };
                     let (mut state, _) = shared
                         .condvar

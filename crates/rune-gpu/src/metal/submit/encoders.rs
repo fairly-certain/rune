@@ -1,13 +1,14 @@
 //! Metal command-buffer and encoder factories, blit encoder telemetry, pre-submit clears/uploads,
 //! and standalone/acceleration-structure commits.
 
+use core::ptr::NonNull;
 use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 #[cfg(debug_assertions)]
 use rune_objc::NSString;
-use rune_objc::autoreleasepool;
+use rune_objc::{RcBlock, autoreleasepool};
 use rune_objc::metal::{
     MTLBlitCommandEncoder, MTLBlitPassDescriptor, MTLCommandBuffer, MTLComputeCommandEncoder,
     MTLComputePassDescriptor, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
@@ -158,10 +159,10 @@ impl Shared {
     ///
     /// Returns without waiting when any uncompleted entry carries `has_external_wait`, because its
     /// signaler may live on another queue, device, API, or later on this thread. Safe to call while
-    /// holding `Shared::state`: command buffers here register no Metal completion handlers that
-    /// acquire `Shared::state`, the shared `MTLCommandQueue` runs committed buffers in FIFO order,
-    /// and every `MTLEvent` wait goes through `MetalEncoder::wait_for_event` (setting
-    /// `has_external_wait`).
+    /// holding `Shared::state`: command buffers here register at most a leaf-lock completion wake
+    /// (`CompletionWakes`) that never acquires `Shared::state`, the shared `MTLCommandQueue` runs
+    /// committed buffers in FIFO order, and every `MTLEvent` wait goes through
+    /// `MetalEncoder::wait_for_event` (setting `has_external_wait`).
     pub(in super::super) fn pace_chunk_commits(&self, st: &State) {
         if st.retire.len() < MAX_IN_FLIGHT_CHUNK_CBS
             || st
@@ -211,6 +212,29 @@ impl Shared {
         // belongs to the same Metal device.
         unsafe {
             pending.cb.encode_signal_event(&self.event, pending.value);
+        }
+        if self.completion_wakes.has_listeners() {
+            #[cfg(not(feature = "test-gpu-noop"))]
+            self.completion_wakes.record_attached_handler();
+            let wakes = Arc::clone(&self.completion_wakes);
+            // Captures only `Arc<CompletionWakes>` (size/align <= 8), so closure align <= 16.
+            let handler: RcBlock<dyn Fn(NonNull<MTLCommandBuffer>)> =
+                RcBlock::new(move |_cb: NonNull<MTLCommandBuffer>| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        wakes.notify();
+                    }))
+                    .ok();
+                });
+            // SAFETY: `pending.cb` has not been committed yet; Metal copies the `'static` block
+            // capturing only `Arc<CompletionWakes>` (`Send + Sync`, leaf lock only, never acquires
+            // `Shared::state`).
+            unsafe {
+                pending.cb.add_completed_handler(handler.as_ptr());
+            }
+        }
+        // SAFETY: `pending.cb` has not been committed yet and all encoders and completion handlers
+        // have been attached on this command buffer.
+        unsafe {
             pending.cb.commit();
         }
         let value = pending.value;

@@ -343,7 +343,8 @@ impl Shared {
     /// One at a time, outside the lock: callbacks may call back into the device. Returns the
     /// value it retired up to.
     pub(in super::super) fn retire(&self) -> u64 {
-        self.retire_inner(false, true)
+        let check_unsignaled = self.completion_wakes.take_dirty();
+        self.retire_inner(check_unsignaled, true)
     }
 
     /// Releases what completed command buffers used, as `retire` does, but leaves the callbacks

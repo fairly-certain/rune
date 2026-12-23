@@ -12,6 +12,8 @@ mod android_abi;
 mod android_tests;
 #[cfg(test)]
 mod completion_tests;
+#[cfg(test)]
+mod completion_wake_tests;
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 mod dmabuf_barrier;
 #[cfg(test)]

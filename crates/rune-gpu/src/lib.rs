@@ -15,6 +15,7 @@ pub mod builtin_dxbc;
 pub mod builtin_spv;
 mod bundle;
 mod compact_wide_color;
+mod completion_wake;
 pub mod configure;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
@@ -142,6 +143,10 @@ pub use builtin_spv::{
 pub use compact_wide_color::{
     CompactWideColorFormat, set_surface_compact_wide_color, surface_compact_wide_color,
     texture_compact_wide_color,
+};
+#[doc(hidden)]
+pub use completion_wake::{
+    CompletionWakeGuard, completion_wake_attached_count, register_completion_wake,
 };
 pub use bundle::{
     RenderBundle, RenderBundleDepthStencil, RenderBundleDescriptor, RenderBundleEncoder,
