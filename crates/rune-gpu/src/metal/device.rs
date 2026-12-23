@@ -116,6 +116,9 @@ pub(crate) struct Shared {
     /// Tracks the active single-threaded callback dispatch turn so concurrent `PollType::Wait`
     /// callers wait until callbacks through their target serial finish running outside locks.
     pub(super) callback_retires: crate::retire::CallbackRetireTracker,
+    /// Leaf-lock registry of event-driven completion wakeup listeners (used by
+    /// `rune-media-surface`'s `CompletionWorker` to wake from `addCompletedHandler:`).
+    pub(super) completion_wakes: Arc<crate::completion_wake::CompletionWakes>,
     /// Active `Device::push_error_scope` stack for capturing shader and pipeline errors.
     pub(super) scopes: Mutex<ErrorScopes>,
     /// `Device::on_uncaptured_error`'s handler: errors no scope captured go to it (`report`).

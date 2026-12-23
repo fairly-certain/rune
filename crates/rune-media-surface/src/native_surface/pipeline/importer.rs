@@ -455,6 +455,9 @@ impl SurfaceImporter {
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let wake = false;
         if in_flight.is_empty() {
+            if wake {
+                self.prepare_completion(completion);
+            }
             let index = queue.submit([encoder.finish()]);
             if wake { self.wake_completion(completion); }
             return index;
@@ -477,6 +480,7 @@ impl SurfaceImporter {
             drop(direct_sems);
             drop(in_flight);
         });
+        self.prepare_completion(completion);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let index = super::imported::submit_with_direct_barriers(queue, encoder, direct_barriers);
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -574,6 +578,15 @@ impl SurfaceImporter {
             evicted
         };
         drop(evicted);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_completion(&self, external: Option<&CompletionSlot>) {
+        if let Some(slot) = external {
+            slot.prepare();
+        } else {
+            self.completion.prepare();
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -112,6 +112,7 @@ pub(in crate::metal) fn new(
         stage_cache: Mutex::new(super::super::shader::StageCache::default()),
         lost: Mutex::new(Lost::default()),
         callback_retires: crate::retire::CallbackRetireTracker::default(),
+        completion_wakes: Arc::new(crate::completion_wake::CompletionWakes::default()),
         scopes: Mutex::new(ErrorScopes::default()),
         uncaptured: Mutex::new(None),
         #[cfg(test)]

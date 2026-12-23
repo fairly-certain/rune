@@ -235,6 +235,11 @@ impl SurfaceRenderer {
             queue,
             frames.iter().map(|(_, imp, _)| imp).chain(direct.iter()),
         );
+        // Ensure a live, completion-wake-registered worker exists and cancel any pending
+        // `exit_when_idle` BEFORE capturing `self.completion.waker()` for timestamp resolves AND
+        // before `queue.submit(...)`, so neither the timestamp callback nor Metal's first
+        // command-buffer commit can observe a retiring or absent worker.
+        self.completion.prepare();
         // A caller may use Renderer::draw_timed with its own query set. Never resolve our
         // unwritten counters in that case; CPU submission/completion notifications still work.
         if let Some(queries) = self.queries.as_ref().filter(|_| {

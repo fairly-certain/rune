@@ -482,6 +482,15 @@ pub fn set_edr_metadata(surface: &crate::Surface<'_>, metadata: Option<EdrMetada
 }
 
 
+/// Returns the device's event-driven completion wakeup registry when `device` belongs to Rune's
+/// native Metal backend.
+#[cfg(not(feature = "test-gpu-noop"))]
+pub(crate) fn completion_wakes(
+    device: &crate::Device,
+) -> Option<std::sync::Arc<crate::completion_wake::CompletionWakes>> {
+    as_metal_device(device).map(|d| std::sync::Arc::clone(&d.shared.completion_wakes))
+}
+
 /// Registers or clears a wake callback invoked off the main thread once a contended in-flight
 /// frame on `surface` finishes and retires its drawable back to `CAMetalLayer`.
 ///
