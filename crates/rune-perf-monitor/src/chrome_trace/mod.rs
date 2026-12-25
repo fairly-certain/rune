@@ -45,6 +45,76 @@ pub(crate) struct TraceEvent {
     pub(crate) kind: TraceEventKind,
 }
 
+const MEM_BIT_RESIDENT: u8 = 1 << 0;
+const MEM_BIT_RESIDENT_PEAK: u8 = 1 << 1;
+const MEM_BIT_FOOTPRINT: u8 = 1 << 2;
+const MEM_BIT_ANON_RSS: u8 = 1 << 3;
+const MEM_BIT_COMMIT: u8 = 1 << 4;
+const MEM_BIT_HEAP_LIVE: u8 = 1 << 5;
+
+/// Compact inline snapshot of a [`crate::process::MemorySample`] stored inside `TraceRing`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MemoryTrace {
+    pub(crate) present: u8,
+    pub(crate) resident: u64,
+    pub(crate) resident_peak: u64,
+    pub(crate) footprint: u64,
+    pub(crate) anon_rss: u64,
+    pub(crate) private_commit: u64,
+    pub(crate) heap_live_bytes: i64,
+}
+
+impl MemoryTrace {
+    #[inline]
+    pub(crate) fn from_sample(sample: crate::process::MemorySample) -> Self {
+        let mut present = 0u8;
+        let mut resident = 0u64;
+        let mut resident_peak = 0u64;
+        let mut footprint = 0u64;
+        let mut anon_rss = 0u64;
+        let mut private_commit = 0u64;
+        let mut heap_live_bytes = 0i64;
+        if let Some(v) = sample.usage.resident {
+            present |= MEM_BIT_RESIDENT;
+            resident = v;
+        }
+        if let Some(v) = sample.usage.resident_peak {
+            present |= MEM_BIT_RESIDENT_PEAK;
+            resident_peak = v;
+        }
+        if let Some(v) = sample.usage.footprint {
+            present |= MEM_BIT_FOOTPRINT;
+            footprint = v;
+        }
+        if let Some(v) = sample.usage.anonymous_resident {
+            present |= MEM_BIT_ANON_RSS;
+            anon_rss = v;
+        }
+        if let Some(v) = sample.usage.private_commit {
+            present |= MEM_BIT_COMMIT;
+            private_commit = v;
+        }
+        if let Some(v) = sample.heap_live_bytes {
+            present |= MEM_BIT_HEAP_LIVE;
+            heap_live_bytes = v;
+        }
+        Self {
+            present,
+            resident,
+            resident_peak,
+            footprint,
+            anon_rss,
+            private_commit,
+            heap_live_bytes,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.present == 0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum TraceEventKind {
     /// Complete CPU stage span (`"ph":"X"`, UI track, `cat: "stage"`).
@@ -79,6 +149,8 @@ pub(crate) enum TraceEventKind {
     LayerTargetAlloc(build_events::LayerTargetAllocTrace),
     /// Acquire-wait sub-span (UI track) or off-thread `PresentWorker` span (`"PresentWorker"`).
     PresentWait(build_events::PresentWaitTrace),
+    /// Process memory counter sample (`"ph":"C"`, `name: "Memory"`, `cat: "memory"`).
+    Memory(MemoryTrace),
     /// Nested host interruption marker (`"ph":"i"`, `"s":"t"`, UI track, `cat: "stage"`).
     Interrupted,
 }
@@ -91,7 +163,10 @@ impl TraceEvent {
             TraceEventKind::PipelineBuild(pb) => (0, pb.dur_ns),
             TraceEventKind::PresentWait(pw) => (0, pw.dur_ns),
             TraceEventKind::GpuFrame { gpu_us, .. } => (0, u64::from(gpu_us).saturating_mul(1_000)),
-            TraceEventKind::Encoded { .. } | TraceEventKind::LayerTargetAlloc(_) | TraceEventKind::Interrupted => (1, 0),
+            TraceEventKind::Encoded { .. }
+            | TraceEventKind::LayerTargetAlloc(_)
+            | TraceEventKind::Memory(_)
+            | TraceEventKind::Interrupted => (1, 0),
         };
         (self.ts_ns, phase_rank, Reverse(dur_ns), self.order)
     }
@@ -420,6 +495,21 @@ impl ChromeTraceRecorder {
         }
     }
 
+    /// Records one [`crate::process::MemorySample`] as a `"ph": "C"` `Memory` counter event when
+    /// recording is enabled. Zero allocation and immediate no-op when disabled.
+    #[inline]
+    pub fn record_memory_sample(&mut self, sample: crate::process::MemorySample) {
+        if !self.recording {
+            return;
+        }
+        let mem = MemoryTrace::from_sample(sample);
+        if mem.is_empty() {
+            return;
+        }
+        let ts_ns = self.rel_ns(sample.at);
+        self.push_event(ts_ns, TraceEventKind::Memory(mem));
+    }
+
     /// Captures an owned, `Send + Sync + 'static` Chrome Trace snapshot ready for JSON export
     /// on any thread.
     pub fn snapshot(&self) -> ChromeTraceExport {
@@ -444,6 +534,7 @@ impl ChromeTraceRecorder {
         ChromeTraceExport {
             process_name: "Rune",
             thread_name: "UI",
+            include_counters: false,
             capacity: self.capacity,
             dropped_events: self.dropped_events(),
             unmatched_gpu_times: self.unmatched_gpu_times,
@@ -625,6 +716,7 @@ impl ChromeTraceRecorder {
 pub struct ChromeTraceExport {
     pub(crate) process_name: &'static str,
     pub(crate) thread_name: &'static str,
+    pub(crate) include_counters: bool,
     pub(crate) capacity: usize,
     pub(crate) dropped_events: u64,
     pub(crate) unmatched_gpu_times: u64,
@@ -643,6 +735,21 @@ impl ChromeTraceExport {
     pub fn with_thread_name(mut self, name: &'static str) -> Self {
         self.thread_name = name;
         self
+    }
+
+    /// Enables or disables emitting derived `"ph": "C"` counter tracks (`Cache` and `GPU`) from
+    /// already-recorded `FrameEncoded` events during JSON serialization. Zero extra recording
+    /// overhead; explicit [`ChromeTraceRecorder::record_memory_sample`] events always emit
+    /// `Memory` counter events regardless of this flag.
+    pub fn with_counters(mut self, enabled: bool) -> Self {
+        self.include_counters = enabled;
+        self
+    }
+
+    /// Whether derived `Cache` and `GPU` counter tracks are emitted during JSON serialization.
+    #[inline]
+    pub fn includes_counters(&self) -> bool {
+        self.include_counters
     }
 
     /// Number of recorded timeline events included in `traceEvents` (excluding metadata events).
@@ -738,6 +845,23 @@ impl WindowMonitor {
         self.sync_gauge();
     }
 
+    /// Records one [`crate::process::MemorySample`] into the opt-in Chrome Trace ring when
+    /// recording is active and the monitor is not frozen. Zero allocation when disabled.
+    pub fn record_trace_memory_sample(&mut self, sample: crate::process::MemorySample) {
+        if self.capture.is_frozen() {
+            return;
+        }
+        let mut trace_grew = false;
+        if let Some(trace) = self.trace.as_deref_mut() {
+            let prev_cap = trace.ring_allocated_capacity();
+            trace.record_memory_sample(sample);
+            trace_grew = trace.ring_allocated_capacity() != prev_cap;
+        }
+        if trace_grew {
+            self.sync_gauge();
+        }
+    }
+
     /// Captures an owned, `Send + Sync + 'static` [`ChromeTraceExport`] from the monitor's
     /// opt-in trace ring (empty trace when recording was never enabled).
     pub fn capture_chrome_trace(&self) -> ChromeTraceExport {
@@ -746,6 +870,7 @@ impl WindowMonitor {
             None => ChromeTraceExport {
                 process_name: "Rune",
                 thread_name: "UI",
+                include_counters: false,
                 capacity: 0,
                 dropped_events: 0,
                 unmatched_gpu_times: 0,
