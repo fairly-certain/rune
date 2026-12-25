@@ -9,7 +9,10 @@ use crate::stages::stage_name_by_index;
 use super::build_events::{
     write_layer_target_alloc_json, write_pipeline_build_json, write_present_wait_json,
 };
-use super::{ChromeTraceExport, TraceEvent, TraceEventKind};
+use super::{
+    ChromeTraceExport, MEM_BIT_ANON_RSS, MEM_BIT_COMMIT, MEM_BIT_FOOTPRINT, MEM_BIT_HEAP_LIVE,
+    MEM_BIT_RESIDENT, MEM_BIT_RESIDENT_PEAK, MemoryTrace, TraceEvent, TraceEventKind,
+};
 
 const PID: u64 = 1;
 const TID_UI: u64 = 1;
@@ -34,10 +37,17 @@ fn write_chrome_trace_json_inner(
 ) -> io::Result<()> {
     let mut sw = ScratchWriter::new(out);
     let out = &mut sw;
-    let has_gpu_track = export
-        .events
-        .iter()
-        .any(|ev| matches!(ev.kind, TraceEventKind::GpuFrame { .. }));
+    let has_gpu_track = export.events.iter().any(|ev| {
+        matches!(ev.kind, TraceEventKind::GpuFrame { .. })
+            || (export.include_counters
+                && matches!(
+                    ev.kind,
+                    TraceEventKind::Encoded {
+                        gpu_stats: Some(_),
+                        ..
+                    }
+                ))
+    });
     let has_warm_track = export.events.iter().any(|ev| {
         matches!(
             ev.kind,
@@ -77,6 +87,20 @@ fn write_chrome_trace_json_inner(
     for ev in export.events.iter() {
         write_sep(out, &mut first)?;
         write_event(out, ev)?;
+        if export.include_counters
+            && let TraceEventKind::Encoded {
+                cache, gpu_stats, ..
+            } = ev.kind
+        {
+            if let Some(c) = cache {
+                write_sep(out, &mut first)?;
+                write_cache_counter(out, ev.ts_ns, c)?;
+            }
+            if let Some(gs) = gpu_stats {
+                write_sep(out, &mut first)?;
+                write_gpu_counter(out, ev.ts_ns, gs)?;
+            }
+        }
     }
 
     out.write_all(b"],\"displayTimeUnit\":\"ms\",\"metadata\":{\"droppedEvents\":")?;
@@ -282,6 +306,7 @@ fn write_event(out: &mut ScratchWriter<'_>, ev: &TraceEvent) -> io::Result<()> {
         TraceEventKind::PresentWait(pw) => {
             write_present_wait_json(out, ev.ts_ns, pw, PID, TID_UI, TID_PRESENT_WORKER)
         }
+        TraceEventKind::Memory(mem) => write_memory_counter(out, ev.ts_ns, mem),
         TraceEventKind::Interrupted => {
             out.write_all(b"{\"name\":\"interrupted\",\"cat\":\"stage\",\"ph\":\"i\",\"s\":\"t\",\"pid\":")?;
             write_u64(out, PID)?;
@@ -316,4 +341,111 @@ fn write_gpu_meta(out: &mut ScratchWriter<'_>, gpu: &rune::GpuMeta) -> io::Resul
     out.write_all(b",\"forcesWholeFrames\":")?;
     out.write_all(if gpu.forces_whole_frames { b"true" } else { b"false" })?;
     out.write_all(b"}")
+}
+
+fn write_bytes_as_mb(out: &mut ScratchWriter<'_>, bytes: u64) -> io::Result<()> {
+    let milli_mb = (u128::from(bytes).saturating_mul(1_000) + (1 << 19)) / (1 << 20);
+    let whole = (milli_mb / 1_000) as u64;
+    let frac = (milli_mb % 1_000) as u16;
+    write_u64(out, whole)?;
+    if frac != 0 {
+        let mut buf = *b".000";
+        buf[1] = b'0' + (frac / 100) as u8;
+        buf[2] = b'0' + ((frac / 10) % 10) as u8;
+        buf[3] = b'0' + (frac % 10) as u8;
+        let mut end = 4;
+        while end > 2 && buf[end - 1] == b'0' {
+            end -= 1;
+        }
+        out.write_all(&buf[..end])?;
+    }
+    Ok(())
+}
+
+fn write_signed_bytes_as_mb(out: &mut ScratchWriter<'_>, bytes: i64) -> io::Result<()> {
+    let abs = bytes.unsigned_abs();
+    let milli_mb = (u128::from(abs).saturating_mul(1_000) + (1 << 19)) / (1 << 20);
+    if bytes < 0 && milli_mb != 0 {
+        out.write_all(b"-")?;
+    }
+    write_bytes_as_mb(out, abs)
+}
+
+fn write_memory_counter(
+    out: &mut ScratchWriter<'_>,
+    ts_ns: u64,
+    mem: MemoryTrace,
+) -> io::Result<()> {
+    out.write_all(b"{\"name\":\"Memory\",\"cat\":\"memory\",\"ph\":\"C\",\"pid\":")?;
+    write_u64(out, PID)?;
+    out.write_all(b",\"ts\":")?;
+    write_ns_as_us(out, ts_ns)?;
+    out.write_all(b",\"args\":{")?;
+    let mut first = true;
+    for (bit, key, val) in [
+        (MEM_BIT_RESIDENT, b"\"rss_mb\":".as_slice(), mem.resident),
+        (MEM_BIT_RESIDENT_PEAK, b"\"rss_peak_mb\":".as_slice(), mem.resident_peak),
+        (MEM_BIT_FOOTPRINT, b"\"footprint_mb\":".as_slice(), mem.footprint),
+        (MEM_BIT_ANON_RSS, b"\"anon_rss_mb\":".as_slice(), mem.anon_rss),
+        (MEM_BIT_COMMIT, b"\"commit_mb\":".as_slice(), mem.private_commit),
+    ] {
+        if mem.present & bit != 0 {
+            if !first {
+                out.write_all(b",")?;
+            }
+            first = false;
+            out.write_all(key)?;
+            write_bytes_as_mb(out, val)?;
+        }
+    }
+    if mem.present & MEM_BIT_HEAP_LIVE != 0 {
+        if !first {
+            out.write_all(b",")?;
+        }
+        out.write_all(b"\"heap_live_mb\":")?;
+        write_signed_bytes_as_mb(out, mem.heap_live_bytes)?;
+    }
+    out.write_all(b"}}")
+}
+
+fn write_cache_counter(
+    out: &mut ScratchWriter<'_>,
+    ts_ns: u64,
+    c: rune::FrameCacheCounts,
+) -> io::Result<()> {
+    out.write_all(b"{\"name\":\"Cache\",\"cat\":\"frame.cache\",\"ph\":\"C\",\"pid\":")?;
+    write_u64(out, PID)?;
+    out.write_all(b",\"tid\":")?;
+    write_u64(out, TID_UI)?;
+    out.write_all(b",\"ts\":")?;
+    write_ns_as_us(out, ts_ns)?;
+    out.write_all(b",\"args\":{\"memo_hits\":")?;
+    write_u64(out, u64::from(c.memo_hits))?;
+    out.write_all(b",\"memo_misses\":")?;
+    write_u64(out, u64::from(c.memo_misses))?;
+    out.write_all(b",\"paint_hits\":")?;
+    write_u64(out, u64::from(c.paint_hits))?;
+    out.write_all(b",\"paint_misses\":")?;
+    write_u64(out, u64::from(c.paint_misses))?;
+    out.write_all(b"}}")
+}
+
+fn write_gpu_counter(
+    out: &mut ScratchWriter<'_>,
+    ts_ns: u64,
+    gs: rune::FrameGpuStats,
+) -> io::Result<()> {
+    out.write_all(b"{\"name\":\"GPU\",\"cat\":\"gpu.counter\",\"ph\":\"C\",\"pid\":")?;
+    write_u64(out, PID)?;
+    out.write_all(b",\"tid\":")?;
+    write_u64(out, TID_GPU)?;
+    out.write_all(b",\"ts\":")?;
+    write_ns_as_us(out, ts_ns)?;
+    out.write_all(b",\"args\":{\"draw_calls\":")?;
+    write_u64(out, u64::from(gs.draw_calls))?;
+    out.write_all(b",\"render_passes\":")?;
+    write_u64(out, u64::from(gs.render_passes))?;
+    out.write_all(b",\"damage_pct\":")?;
+    write_u64(out, u64::from(gs.damage_pct))?;
+    out.write_all(b"}}")
 }

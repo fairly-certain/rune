@@ -17,7 +17,8 @@ use rune_present::timing::stage::{
 
 use crate::export_tests::{Json, JsonParser};
 use crate::{
-    ChromeTraceRecorder, Control, DEFAULT_TRACE_CAPACITY, MonitorConfig, WindowMonitor,
+    ChromeTraceRecorder, Control, DEFAULT_TRACE_CAPACITY, MemorySample, MonitorConfig, Usage,
+    WindowMonitor,
 };
 
 fn t(base: Instant, ns: u64) -> Instant {
@@ -959,4 +960,160 @@ fn inline_and_duplicate_gpu_times_do_not_emit_duplicate_spans_and_wrap_takes_new
     assert_eq!(wgpu.len(), 1);
     assert_eq!(wgpu[0].get("ts").as_f64(), 90_000.0);
     assert_eq!(wgpu[0].get("dur").as_f64(), 333.0);
+}
+
+#[test]
+fn disabled_recorder_and_monitor_skip_memory_samples_without_allocating() {
+    let base = rune::time::now();
+    let mut usage = Usage::default();
+    usage.resident = Some(128 * 1024 * 1024);
+    usage.footprint = Some(96 * 1024 * 1024);
+    let sample = MemorySample {
+        at: base,
+        usage,
+        heap_live_bytes: Some(32 * 1024 * 1024),
+    };
+
+    let mut rec = ChromeTraceRecorder::with_default_capacity();
+    rec.record_memory_sample(sample);
+    assert!(!rec.is_allocated());
+    assert!(rec.is_empty());
+    assert_eq!(rec.retained_bytes(), 0);
+
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).expect("config");
+    mon.record_trace_memory_sample(sample);
+    assert!(!mon.is_trace_ring_allocated());
+    assert_eq!(mon.trace_event_count(), 0);
+}
+
+#[test]
+fn memory_cache_and_gpu_counters_export_valid_chrome_trace_json() {
+    let base = rune::time::now();
+    let mut rec = ChromeTraceRecorder::new(64);
+    rec.set_recording(true);
+
+    // Frame 0 at t = 1 ms with cache + GPU stats.
+    rec.record_encoded_parts(
+        t(base, 1_000_000),
+        0,
+        FrameOutcome::Drawn,
+        None,
+        Some(0.8),
+        Some(0.5),
+        Some(120.0),
+        None,
+        Some(cache_counts(10, 2, 18, 4)),
+        Some(FrameGpuStats::new(None, 24, 3, 60, None)),
+    );
+
+    // Memory sample at t = 2 ms.
+    let mut u1 = Usage::default();
+    u1.resident = Some(100 * 1024 * 1024 + 512 * 1024);
+    u1.resident_peak = Some(120 * 1024 * 1024);
+    u1.footprint = Some(80 * 1024 * 1024);
+    u1.anonymous_resident = Some(64 * 1024 * 1024);
+    u1.private_commit = Some(90 * 1024 * 1024);
+    rec.record_memory_sample(MemorySample {
+        at: t(base, 2_000_000),
+        usage: u1,
+        heap_live_bytes: Some(25 * 1024 * 1024),
+    });
+
+    // Empty memory sample (all None) must be ignored.
+    rec.record_memory_sample(MemorySample {
+        at: t(base, 3_000_000),
+        usage: Usage::default(),
+        heap_live_bytes: None,
+    });
+
+    // Frame 1 at t = 5 ms + negative heap delta edge case.
+    rec.record_encoded_parts(
+        t(base, 5_000_000),
+        1,
+        FrameOutcome::Drawn,
+        None,
+        Some(0.4),
+        Some(0.3),
+        Some(120.0),
+        None,
+        Some(cache_counts(14, 1, 22, 2)),
+        Some(FrameGpuStats::new(Some(720), 12, 2, 30, None)),
+    );
+    let mut u2 = Usage::default();
+    u2.resident = Some(104 * 1024 * 1024);
+    rec.record_memory_sample(MemorySample {
+        at: t(base, 6_000_000),
+        usage: u2,
+        heap_live_bytes: Some(-512 * 1024),
+    });
+
+    // Without `with_counters(true)`, explicit Memory counters emit but derived Cache/GPU do not.
+    let default_export = rec.snapshot();
+    assert!(!default_export.includes_counters());
+    let default_root = JsonParser::parse(&default_export.to_json_string()).expect("valid JSON");
+    let default_counters: Vec<&Json> = default_root
+        .get("traceEvents")
+        .as_arr()
+        .iter()
+        .filter(|e| e.get("ph").as_str() == "C")
+        .collect();
+    assert_eq!(default_counters.len(), 2);
+    assert!(default_counters.iter().all(|e| e.get("name").as_str() == "Memory"));
+
+    // With `with_counters(true)`, Memory + Cache + GPU counter tracks all emit cleanly.
+    let counter_export = rec.snapshot().with_counters(true);
+    assert!(counter_export.includes_counters());
+    let json_text = counter_export.to_json_string();
+    let root = JsonParser::parse(&json_text).expect("valid JSON");
+    let events = root.get("traceEvents").as_arr();
+    let counters: Vec<&Json> = events
+        .iter()
+        .filter(|e| e.get("ph").as_str() == "C")
+        .collect();
+    assert_eq!(counters.len(), 6, "expected 2 Memory + 2 Cache + 2 GPU counters: {json_text}");
+
+    let mem_evs: Vec<&Json> = counters
+        .iter()
+        .copied()
+        .filter(|e| e.get("name").as_str() == "Memory")
+        .collect();
+    assert_eq!(mem_evs.len(), 2);
+    assert_eq!(mem_evs[0].get("args").get("rss_mb").as_f64(), 100.5);
+    assert_eq!(mem_evs[0].get("args").get("rss_peak_mb").as_f64(), 120.0);
+    assert_eq!(mem_evs[0].get("args").get("footprint_mb").as_f64(), 80.0);
+    assert_eq!(mem_evs[0].get("args").get("anon_rss_mb").as_f64(), 64.0);
+    assert_eq!(mem_evs[0].get("args").get("commit_mb").as_f64(), 90.0);
+    assert_eq!(mem_evs[0].get("args").get("heap_live_mb").as_f64(), 25.0);
+    assert_eq!(mem_evs[1].get("args").get("heap_live_mb").as_f64(), -0.5);
+
+    let cache_evs: Vec<&Json> = counters
+        .iter()
+        .copied()
+        .filter(|e| e.get("name").as_str() == "Cache")
+        .collect();
+    assert_eq!(cache_evs.len(), 2);
+    assert_eq!(cache_evs[0].get("args").get("memo_hits").as_f64(), 10.0);
+    assert_eq!(cache_evs[0].get("args").get("memo_misses").as_f64(), 2.0);
+    assert_eq!(cache_evs[0].get("args").get("paint_hits").as_f64(), 18.0);
+    assert_eq!(cache_evs[0].get("args").get("paint_misses").as_f64(), 4.0);
+
+    let gpu_evs: Vec<&Json> = counters
+        .iter()
+        .copied()
+        .filter(|e| e.get("name").as_str() == "GPU")
+        .collect();
+    assert_eq!(gpu_evs.len(), 2);
+    assert_eq!(gpu_evs[0].get("args").get("draw_calls").as_f64(), 24.0);
+    assert_eq!(gpu_evs[0].get("args").get("render_passes").as_f64(), 3.0);
+    assert_eq!(gpu_evs[0].get("args").get("damage_pct").as_f64(), 60.0);
+
+    // Check monotonic ts across counters of each track.
+    for track_evs in [&mem_evs, &cache_evs, &gpu_evs] {
+        for pair in track_evs.windows(2) {
+            assert!(
+                pair[1].get("ts").as_f64() >= pair[0].get("ts").as_f64(),
+                "counter timestamps must be monotonic"
+            );
+        }
+    }
 }
