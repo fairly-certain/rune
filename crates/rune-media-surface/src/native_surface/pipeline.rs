@@ -793,12 +793,17 @@ impl SurfaceRenderer {
         self.extra.iter().map(|(f, _)| *f).collect()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_vendor = "apple", feature = "metal-backend"))]
     pub(super) fn has_fast_pipeline(&self) -> bool {
         self.fast_pipeline.is_some()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_vendor = "apple", feature = "metal-backend"))]
+    pub(crate) fn has_fast_pipeline_for(&self, format: rune_gpu::TextureFormat) -> bool {
+        self.fast_pipeline_for(format).is_some()
+    }
+
+    #[cfg(all(test, target_vendor = "apple", feature = "metal-backend"))]
     pub(super) fn draw_uses_fast_path(&self, index: usize) -> bool {
         self.draws[index].sdr_nv12_fast
     }

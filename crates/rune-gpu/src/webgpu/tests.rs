@@ -850,7 +850,8 @@ fn retained_scratch_pool_merges_bounds_capacity_handles_reentrancy_and_clears() 
     merge_retained_scratch(&pool, &closed, &mut dst, second);
     assert_eq!(dst, [1, 2, 3, 4]);
     assert_eq!(pool.borrow().len(), 2);
-    assert_eq!(pop_retained_scratch(&pool).as_ptr(), second_ptr);
+    let popped = pop_retained_scratch(&pool);
+    assert_eq!(popped.as_ptr(), second_ptr);
 
     let mut oversized = Vec::with_capacity(MAX_RETAINED_SCRATCH_CAP + 1);
     oversized.push(5);

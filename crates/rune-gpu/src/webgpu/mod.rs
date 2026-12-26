@@ -156,7 +156,7 @@ fn merge_retained_scratch<T>(pool: &RefCell<Vec<Vec<T>>>, closed: &Cell<bool>, d
     } else if dst.is_empty() {
         recycle_retained_scratch(pool, closed, core::mem::replace(dst, src));
     } else {
-        dst.extend(src.drain(..));
+        dst.append(&mut src);
         recycle_retained_scratch(pool, closed, src);
     }
 }

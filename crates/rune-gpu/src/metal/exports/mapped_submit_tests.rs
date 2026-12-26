@@ -1126,7 +1126,9 @@ fn reentrant_failed_map_mapping_used_buffer_rejects_submission_and_cancels_ready
         src_for_cb.slice(..).map_async(MapMode::Write, move |res| {
             rm2.store(res.is_ok(), Ordering::SeqCst);
         });
-        let _ = dev_for_cb.poll(PollType::wait_indefinitely());
+        dev_for_cb
+            .poll(PollType::wait_indefinitely())
+            .expect("poll inside reentrant callback");
     });
 
     queue.submit([enc.finish()]);

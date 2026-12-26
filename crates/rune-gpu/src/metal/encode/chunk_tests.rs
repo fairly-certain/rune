@@ -334,6 +334,7 @@ fn clear_subresources_accumulates_passes_across_calls_and_flushes_held_on_rotate
     let repeat_sub = |count: u32| (0..count).map(|_| Subresource { mip: 0, layer: 0 });
 
     // Submit a drawable-flagged encoder so a held buffer owns `held_val` before clears accumulate.
+    shared.lock().active_drawables += 1;
     let mut held_enc = MetalEncoder::new(Arc::clone(&shared), Some("chunk-clear-held"));
     let _ = open_pass_encoder(
         held_enc.rec(),
@@ -401,6 +402,7 @@ fn clear_subresources_accumulates_passes_across_calls_and_flushes_held_on_rotate
 
     {
         let mut st = shared.lock();
+        st.active_drawables = st.active_drawables.saturating_sub(1);
         shared.flush_held(&mut st);
         shared.commit_clears(&mut st);
         assert!(st.clears_state().is_none());

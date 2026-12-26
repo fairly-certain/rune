@@ -522,7 +522,9 @@ fn multi_worker_same_metal_device_isolates_armed_accounting() {
     let cb = enc.finish();
     let idx = queue.submit([cb]);
     let _ = idx;
-    let _ = device.poll(rune_gpu::PollType::wait_indefinitely());
+    device
+        .poll(rune_gpu::PollType::wait_indefinitely())
+        .expect("poll GPU completion");
 
     assert_eq!(
         worker_a.armed_pending(),

@@ -160,7 +160,7 @@ impl std::fmt::Debug for PooledRenderPassDesc {
 
 impl PooledRenderPassDesc {
     fn new() -> Self {
-        let desc = autoreleasepool(|| MTLRenderPassDescriptor::new());
+        let desc = autoreleasepool(MTLRenderPassDescriptor::new);
         Self {
             desc,
             color_mask: 0,

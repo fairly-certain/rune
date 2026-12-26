@@ -219,3 +219,240 @@ fn video_metallib_target_selection_distinguishes_macos_ios_and_ios_simulator() {
         include_bytes!("../../shaders/metal/video_native_ios_sim.metallib").as_slice(),
     );
 }
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+#[test]
+fn all_video_metallib_entries_load_and_build_pipelines_without_wgsl_compiler() {
+    use std::collections::BTreeSet;
+    use std::ffi::c_void;
+    use std::ptr::NonNull;
+
+    use rune_objc::metal::{
+        MTLComputePipelineDescriptor, MTLPipelineOption, MTLPixelFormat,
+        MTLRenderPipelineDescriptor,
+    };
+    use rune_objc::{AnyObject, NSString, autoreleasepool};
+
+    use super::SurfaceRenderer;
+    use super::gpu_tests::Gpu;
+
+    #[allow(unsafe_code)]
+    #[link(name = "System")]
+    unsafe extern "C" {
+        fn dispatch_data_create(
+            buffer: NonNull<c_void>,
+            size: usize,
+            queue: *mut c_void,
+            destructor: *const c_void,
+        ) -> *mut AnyObject;
+        fn dispatch_release(object: *mut AnyObject);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum EntryStage {
+        Vertex,
+        Fragment,
+        Compute,
+    }
+
+    fn entry_stage(symbol: &str) -> EntryStage {
+        let entry = symbol.split_once("::").map_or(symbol, |(_, name)| name);
+        if entry == "vs" || entry.starts_with("vs_") {
+            EntryStage::Vertex
+        } else if entry == "fs" || entry.starts_with("fs_") {
+            EntryStage::Fragment
+        } else {
+            EntryStage::Compute
+        }
+    }
+
+    let Some(gpu) = Gpu::try_new(rune_gpu::metal::instance()) else {
+        return;
+    };
+    let Some(raw_device) = rune_gpu::metal::raw_device(&gpu.device) else {
+        return;
+    };
+
+    assert!(
+        !metal::table::SOURCES.is_empty(),
+        "metal_table::SOURCES must not be empty"
+    );
+    for pair in metal::table::SOURCES.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "metal_table::SOURCES must be strictly sorted"
+        );
+    }
+    assert!(
+        !metal::table::FUNCTIONS.is_empty(),
+        "metal_table::FUNCTIONS must not be empty"
+    );
+    for pair in metal::table::FUNCTIONS.windows(2) {
+        assert!(
+            pair[0].0 < pair[1].0,
+            "metal_table::FUNCTIONS must be strictly sorted by key"
+        );
+    }
+
+    autoreleasepool(|| {
+        let bytes = metal::active_library();
+        assert!(
+            bytes.starts_with(b"MTLB"),
+            "active video metallib must start with MTLB magic"
+        );
+
+        #[allow(unsafe_code)]
+        let library = unsafe {
+            // SAFETY: `bytes` is a non-empty `'static` slice; passing a null destructor
+            // (`DISPATCH_DATA_DESTRUCTOR_DEFAULT`) makes libdispatch copy `bytes`.
+            // `dispatch_release` balances `dispatch_data_create` once Metal finishes reading.
+            let data = dispatch_data_create(
+                NonNull::from(bytes).cast(),
+                bytes.len(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!data.is_null(), "dispatch_data_create returned null");
+            let lib = raw_device.new_library_with_data(data.cast_const());
+            dispatch_release(data);
+            lib
+        }
+        .expect("active video_native*.metallib must load into MTLDevice");
+
+        let raw_names = library.function_names();
+        let mut archive_names = BTreeSet::new();
+        for i in 0..raw_names.len() {
+            let Some(ptr) = raw_names.get_raw(i) else {
+                continue;
+            };
+            if ptr.is_null() {
+                continue;
+            }
+            #[allow(unsafe_code)]
+            // SAFETY: `MTLLibrary.functionNames` contains toll-free bridged `NSString *`.
+            let name = unsafe { NSString::read_ptr(ptr.cast()) };
+            archive_names.insert(name);
+        }
+
+        let mut vertex_fns = Vec::new();
+        let mut fragment_fns = Vec::new();
+        let mut compute_fns = Vec::new();
+
+        for &(key, symbol, _sized, _workgroup, _wg_mem) in metal::table::FUNCTIONS {
+            assert!(
+                archive_names.contains(symbol),
+                "metal_table entry ({key}, {symbol}) missing from active video metallib"
+            );
+            let func = library
+                .new_function_with_name(&NSString::from_str(symbol))
+                .unwrap_or_else(|| {
+                    panic!("MTLLibrary::new_function_with_name failed for ({key}, {symbol})")
+                });
+            assert_eq!(
+                func.name().to_string(),
+                symbol,
+                "loaded MTLFunction name mismatch for key {key}"
+            );
+            match entry_stage(symbol) {
+                EntryStage::Vertex => vertex_fns.push((symbol, func)),
+                EntryStage::Fragment => fragment_fns.push((symbol, func)),
+                EntryStage::Compute => compute_fns.push((symbol, func)),
+            }
+        }
+
+        if !vertex_fns.is_empty() || !fragment_fns.is_empty() {
+            assert!(
+                !vertex_fns.is_empty() && !fragment_fns.is_empty(),
+                "video metallib render entries must include both vertex and fragment shaders (got {} vs, {} fs)",
+                vertex_fns.len(),
+                fragment_fns.len()
+            );
+
+            let mut matched_vs = vec![false; vertex_fns.len()];
+            let mut matched_fs = vec![false; fragment_fns.len()];
+            let mut first_err_for_vs: Vec<Option<String>> = vec![None; vertex_fns.len()];
+            let mut first_err_for_fs: Vec<Option<String>> = vec![None; fragment_fns.len()];
+
+            for (vi, (vs_sym, vs_fn)) in vertex_fns.iter().enumerate() {
+                for (fi, (fs_sym, fs_fn)) in fragment_fns.iter().enumerate() {
+                    let desc = MTLRenderPipelineDescriptor::new();
+                    desc.set_vertex_function(Some(vs_fn));
+                    desc.set_fragment_function(Some(fs_fn));
+                    #[allow(unsafe_code)]
+                    // SAFETY: Color attachment slot 0 always exists on a fresh descriptor.
+                    let att = unsafe { desc.color_attachments().object_at_indexed_subscript(0) };
+                    att.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+
+                    match raw_device.new_render_pipeline_state(&desc, MTLPipelineOption::None, None)
+                    {
+                        Ok(_pso) => {
+                            matched_vs[vi] = true;
+                            matched_fs[fi] = true;
+                        }
+                        Err(err) => {
+                            let msg = format!("{vs_sym} + {fs_sym}: {err:?}");
+                            first_err_for_vs[vi].get_or_insert_with(|| msg.clone());
+                            first_err_for_fs[fi].get_or_insert(msg);
+                        }
+                    }
+                }
+            }
+
+            for (vi, (vs_sym, _)) in vertex_fns.iter().enumerate() {
+                assert!(
+                    matched_vs[vi],
+                    "vertex entry {vs_sym} failed to build an MTLRenderPipelineState with any fragment entry ({:?})",
+                    first_err_for_vs[vi]
+                );
+            }
+            for (fi, (fs_sym, _)) in fragment_fns.iter().enumerate() {
+                assert!(
+                    matched_fs[fi],
+                    "fragment entry {fs_sym} failed to build an MTLRenderPipelineState with any vertex entry ({:?})",
+                    first_err_for_fs[fi]
+                );
+            }
+        }
+
+        for (cs_sym, cs_fn) in &compute_fns {
+            let desc = MTLComputePipelineDescriptor::new();
+            desc.set_compute_function(Some(cs_fn));
+            raw_device
+                .new_compute_pipeline_state(&desc, MTLPipelineOption::None, None)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "compute entry {cs_sym} failed to build MTLComputePipelineState: {err:?}"
+                    )
+                });
+        }
+    });
+
+    // Verify SurfaceRenderer resolves both the full video.wgsl and fast video_sdr_nv12.wgsl
+    // pipelines across SDR and HDR target formats with zero runtime WGSL fallback misses.
+    let misses_before = rune_gpu::metal::builtin_misses();
+    let initial_format = rune_gpu::TextureFormat::Bgra8Unorm;
+    let mut renderer = SurfaceRenderer::new(&gpu.device, initial_format);
+    assert!(
+        renderer.has_fast_pipeline_for(initial_format),
+        "SurfaceRenderer::new must construct fast_pipeline for {initial_format:?} from metallib without WGSL compiler"
+    );
+    for format in [
+        rune_gpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureFormat::Rgba16Float,
+    ] {
+        renderer.ensure_format(&gpu.device, format);
+        assert!(
+            renderer.has_format(format),
+            "SurfaceRenderer::ensure_format failed for {format:?}"
+        );
+        assert!(
+            renderer.has_fast_pipeline_for(format),
+            "SurfaceRenderer::ensure_format must construct fast_pipeline for {format:?} from metallib without WGSL compiler"
+        );
+    }
+    assert_eq!(
+        rune_gpu::metal::builtin_misses(),
+        misses_before,
+        "SurfaceRenderer pipeline creation must resolve every builtin video shader from video_native*.metallib with zero misses"
+    );
+}

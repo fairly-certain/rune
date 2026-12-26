@@ -100,6 +100,13 @@ Full patterns, edge cases, and before/after examples live in [`docs/rust-best-pr
 - **Concurrency & filesystem I/O:** Bind `.lock()`/`.read()`/`.write()` extractions in a standalone `let` before `match`/`if let`/`while let`, drop retired allocations and run I/O outside locks, isolate hot atomics (`#[repr(align(64))]`) with Reserve-First / unwind-safe guards, use `DirEntry::file_type()`, and open untrusted files without TOCTOU races (`O_NOFOLLOW | O_NONBLOCK` on Unix, `FILE_FLAG_OPEN_REPARSE_POINT` on Windows).
 - **Unsafe & strict provenance:** Use `.addr()`, `with_addr`, `ptr::without_provenance*`, `ptr::with_exposed_provenance*`, and `ptr::from_ref`/`from_mut` instead of `as` pointer-integer casts; project uninitialized/aliased fields with `&raw const`/`&raw mut`; pass full-slice `.as_ptr()` to FFI (never `&slice[i]`), use `read_unaligned` on byte streams, and prefer typed `objc2` bindings over raw `msg_send!`. Keep Win32 `lParam` buffers raw (`ptr::with_exposed_provenance{,_mut}` plus raw place reads and writes); CI's `win32-lparam-casts` job runs `node scripts/check-win32-lparam-casts.mjs` on the production files of `platform/win32/`, `window/win32/` and `platform/ime/`.
 
+## Media & GPU backend contracts
+
+- **Shipping Apple metallib contract:** Downstream Apple apps compile `rune-media-surface` with `--no-default-features --features metal-backend` (no `metal-wgsl-compiler` and no `wgsl-compiler`). Any new `.wgsl` shader must be precompiled into `crates/rune-media-surface/shaders/metal/video_native{,_ios,_ios_sim}.metallib` and registered in `crates/rune-media-surface/src/native_surface/metal_table.rs` via `scripts/precompile-metal-shaders.sh`. Verify with `bash scripts/check-matrix.sh`.
+- **Metal completion & drawable drop invariants:** Never drop an unpresented drawable without flushing its held command buffer (`State::active_drawables` and `MetalOutput::drop`), associate completion timestamps with exact submission serials atomically, and keep `ArmedWakes` scoped per-submission/worker.
+- **Vulkan completion invariant:** Reap already-completed timeline batches before waiting and on timeout/device-loss (`VulkanSync::wait_for_next_completion` / `VulkanDevice::wait_for_next_completion`) so late-published callbacks never strand behind a blocked subsequent submission.
+- **Cargo env rule:** Unset `RUSTUP_TOOLCHAIN`, `RUSTFLAGS`, and `CARGO_BUILD_BUILD_DIR` when running `cargo` directly (handled automatically by `scripts/check-matrix.sh`), and run `bash scripts/check-matrix.sh` before pushing.
+
 ## This repo is public
 
 Everything pushed stays public in history. Before committing, run `git diff --cached | rg -n '/Users/|/private/var/|\.ts\.net|ses_[A-Za-z0-9]{20}'` and keep these out:

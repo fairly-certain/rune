@@ -26,6 +26,8 @@ mod pending_writes;
 mod pending_writes_tests;
 mod submit;
 #[cfg(test)]
+mod completion_tests;
+#[cfg(test)]
 mod tests;
 mod trim;
 #[cfg(test)]

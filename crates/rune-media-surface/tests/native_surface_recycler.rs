@@ -209,7 +209,7 @@ fn push_strided_bytes_with_recycler_returns_untouched_storage_on_replace_and_rej
     let surface = NativeSurface::new();
     let recycler = Arc::new(RecordingRecycler::default());
 
-    let mut padded = vec![0xDE, 0xAD, 0xBE, 0xEF].repeat(8);
+    let mut padded = [0xDE, 0xAD, 0xBE, 0xEF].repeat(8);
     padded[0..4].copy_from_slice(&[255, 0, 0, 0x00]);
     padded[16..20].copy_from_slice(&[0, 0, 255, 0x42]);
     let snapshot = padded.clone();
