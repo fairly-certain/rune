@@ -94,7 +94,7 @@ pub fn poll(
 
 /// Core of [`poll`], factored out so unit tests can exercise pre-poll and mid-poll loss across
 /// every target without requiring a live GPU backend.
-fn poll_using(
+pub(crate) fn poll_using(
     mut is_removed: impl FnMut() -> bool,
     poll: impl FnOnce() -> Result<crate::PollStatus, crate::PollError>,
 ) -> Result<crate::PollStatus, PollFailed> {

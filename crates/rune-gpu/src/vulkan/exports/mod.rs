@@ -406,6 +406,23 @@ impl Device {
         }
     }
 
+    pub(crate) fn wait_for_next_completion(
+        &self,
+        timeout: core::time::Duration,
+    ) -> Result<PollStatus, PollError> {
+        match self.0.wait_for_next_completion(timeout) {
+            Ok(status) => Ok(status),
+            Err(VulkanError::Vulkan { code: vk::Result::TIMEOUT, .. }) => Err(PollError::Timeout),
+            Err(VulkanError::WrongSubmissionIndex { requested, last }) => {
+                Err(PollError::WrongSubmissionIndex(requested, last))
+            }
+            Err(err) => {
+                resources::report_vk_error(&self.0.shared.error_hub, &err);
+                Ok(PollStatus::Poll)
+            }
+        }
+    }
+
     #[must_use]
     pub fn create_buffer(&self, desc: &BufferDescriptor<Label<'_>>) -> Buffer {
         match self.0.create_buffer(desc) {

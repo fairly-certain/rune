@@ -300,3 +300,47 @@ fn metal_first_submission_and_restart_after_retirement_register_before_submit() 
         );
     }
 }
+
+#[test]
+fn wait_succeeded_skips_backoff_and_resets_tier_for_subsequent_poll() {
+    let seen_backoff = Arc::new(Mutex::new(Vec::<Duration>::new()));
+    let backoff_log = seen_backoff.clone();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_worker = polls.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+
+    let worker = CompletionWorker::spawn_with_backoff(
+        move || {
+            let n = polls_worker.fetch_add(1, Ordering::Relaxed);
+            match n {
+                0 | 1 => Ok(rune_gpu::PollStatus::Poll),
+                2 => Ok(rune_gpu::PollStatus::WaitSucceeded),
+                3 => Ok(rune_gpu::PollStatus::Poll),
+                _ => {
+                    done_tx.send(n).ok();
+                    Ok(rune_gpu::PollStatus::QueueEmpty)
+                }
+            }
+        },
+        move |dur| {
+            backoff_log.lock().unwrap().push(dur);
+            Duration::ZERO
+        },
+    );
+
+    worker.wake();
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(4));
+    worker.waker().wait_idle();
+    drop(worker);
+
+    // First two `Poll` results step 1 ms -> 4 ms; `WaitSucceeded` skips backoff and resets the
+    // tier so the fourth poll sleeps 1 ms instead of 8 ms.
+    assert_eq!(
+        *seen_backoff.lock().unwrap(),
+        vec![
+            Duration::from_millis(1),
+            Duration::from_millis(4),
+            Duration::from_millis(1),
+        ]
+    );
+}

@@ -539,6 +539,48 @@ impl VulkanSync {
         Ok(target_serial == 0 || self.callback_retires.wait(target_serial, deadline))
     }
 
+    /// Reaps any already-completed submissions, then waits up to `timeout` for the earliest
+    /// remaining in-flight submission to complete without holding device/queue/submit/sync locks,
+    /// and reaps again on both completion and timeout so late-published timeline callbacks are
+    /// never stranded behind a blocked subsequent submission.
+    ///
+    /// Returns `Ok(true)` when the call actually blocked waiting or retired at least one
+    /// completion, and `Ok(false)` when nothing was retired and no in-flight submission existed
+    /// to wait on.
+    pub(crate) fn wait_for_next_completion(
+        &self,
+        shared: &VulkanDeviceShared,
+        timeout: Duration,
+    ) -> Result<bool, VulkanError> {
+        let before = self.last_completed.load(Ordering::Acquire);
+        // Always reap first: preserves `poll_completed` retirement on hardware loss / logical
+        // destroy and drains any late-published timeline callbacks before blocking on a newer
+        // submission.
+        let after_pre = self.poll_completed(shared)?;
+        let retired_pre = after_pre > before;
+
+        let target = {
+            let state = lock_unpoison(&self.state);
+            match &state.backend {
+                SyncBackend::Timeline { .. } => next_completion_target(
+                    self.last_completed.load(Ordering::Acquire),
+                    self.last_submitted.load(Ordering::Acquire),
+                ),
+                SyncBackend::FenceRing { in_flight, .. } => {
+                    in_flight.front().map(|&(serial, _)| serial)
+                }
+            }
+        };
+        let Some(target) = target else {
+            return Ok(retired_pre);
+        };
+        let _done = self.wait_for_serial_fence_only(shared, target, Some(timeout))?;
+        // Reap on both completion and timeout so callbacks published during the wait are never
+        // stranded if `target` itself remained blocked.
+        let _ = self.poll_completed(shared)?;
+        Ok(true)
+    }
+
     /// Waits for GPU completion through `target_serial` and reaps locally ready objects without
     /// blocking on callbacks already executing on other threads (safe under internal surface locks).
     pub(crate) fn wait_for_serial_fence_only(
@@ -743,6 +785,12 @@ impl VulkanSync {
             }
         }
     }
+}
+
+/// Returns the earliest committed serial strictly ahead of `completed`, or `None` when idle.
+#[inline]
+pub(super) fn next_completion_target(completed: u64, submitted: u64) -> Option<u64> {
+    (completed < submitted).then(|| completed.saturating_add(1))
 }
 
 enum WaitTarget {

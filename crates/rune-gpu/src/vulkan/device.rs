@@ -786,6 +786,36 @@ impl VulkanDevice {
             }
         }
     }
+
+    /// Requests up to `timeout` of lock-free waiting on the earliest in-flight GPU completion,
+    /// retiring ready completions immediately and preserving `poll(PollType::Poll)` retirement
+    /// semantics on hardware loss and logical destruction.
+    ///
+    /// Returns [`PollStatus::QueueEmpty`] once all submitted work has completed and no pending
+    /// writes remain, [`PollStatus::WaitSucceeded`] after waiting or retiring work while newer
+    /// work remains in flight, or [`PollStatus::Poll`] when no wait or retirement occurred (e.g.
+    /// unflushed pending writes during teardown) so the caller backs off instead of spinning.
+    pub fn wait_for_next_completion(
+        &self,
+        timeout: core::time::Duration,
+    ) -> Result<PollStatus, VulkanError> {
+        self.shared.error_hub.fire_pending_destroy_on_poll();
+        if self.shared.is_hardware_lost() {
+            super::sync::discard_pending_writes_shared(&self.shared);
+        } else if self.shared.pending_writes.has_pending() {
+            let _ = super::sync::flush_pending_writes_shared(&self.shared)?;
+        }
+        let waited_or_retired = self.shared.sync.wait_for_next_completion(&self.shared, timeout)?;
+        if self.shared.sync.last_completed_serial() >= self.shared.sync.last_submitted_serial()
+            && !self.shared.pending_writes.has_pending()
+        {
+            Ok(PollStatus::QueueEmpty)
+        } else if waited_or_retired {
+            Ok(PollStatus::WaitSucceeded)
+        } else {
+            Ok(PollStatus::Poll)
+        }
+    }
 }
 
 pub use super::texture::{TextureMemoryKind, VulkanTexture};

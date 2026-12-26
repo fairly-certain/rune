@@ -239,10 +239,15 @@ pub(crate) struct CompletionWorker {
 #[cfg(test)]
 type BackoffHook = Box<dyn FnMut(Duration) -> Duration + Send>;
 
+/// Bounded wait chunk on native Vulkan so `CompletionWorker::stop()` always exits promptly even
+/// while a long-running GPU submission remains in flight.
+const VULKAN_WAIT_TIMEOUT: Duration = Duration::from_millis(8);
+
 impl CompletionWorker {
-    /// Polls `device` after each wakeup, and submits the resolves a surface configure kept
-    /// back (`Parked`) once it may: while one is still parked the device counts as busy, so the
-    /// worker comes back for it instead of going idle.
+    /// Polls `device` after each wakeup (using a bounded lock-free semaphore/fence wait on native
+    /// Vulkan, and event-driven `addCompletedHandler:` wakeup on native Metal), and submits the
+    /// resolves a surface configure kept back (`Parked`) once it may: while one is still parked
+    /// the device counts as busy, so the worker comes back for it instead of going idle.
     pub(crate) fn spawn(device: rune_gpu::Device, resolves: Arc<Parked<Resolve>>) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(WorkerState {
@@ -266,7 +271,11 @@ impl CompletionWorker {
             wake_guard,
             move || {
                 let submitted = resolves.submit();
-                let status = rune_gpu::health::poll(&device, rune_gpu::PollType::Poll)?;
+                let status = if submitted {
+                    rune_gpu::poll_or_wait_completion(&device, VULKAN_WAIT_TIMEOUT)?
+                } else {
+                    rune_gpu::health::poll(&device, rune_gpu::PollType::Poll)?
+                };
                 Ok(if submitted {
                     status
                 } else {
@@ -781,10 +790,10 @@ fn run_loop(
     poll: &mut impl FnMut() -> Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>,
     #[cfg(test)] mut on_backoff: Option<BackoffHook>,
 ) {
-    // Nonblocking poll releases wgpu's snatch lock before sleeping. A fence wait here
-    // would keep that read lock and serialize queue.present's write lock behind GPU work.
-    // Wakeups are coalesced; the final frame still completes after the window goes idle.
-    // A lost device's work never finishes: the worker stops rather than poll it forever.
+    // Non-blocking polls release backend locks before sleeping in `condvar.wait_timeout_while`.
+    // Native Vulkan returns `PollStatus::WaitSucceeded` after a bounded lock-free semaphore/fence
+    // wait, looping directly without adding extra backoff sleep. Wakeups are coalesced; the final
+    // frame still completes after the window goes idle. A lost device stops the worker immediately.
     let mut backoff = BackoffState::default();
     loop {
         {
@@ -832,6 +841,21 @@ fn run_loop(
                         }
                         Signal::Idle | Signal::Pending | Signal::Stopped => unreachable!(),
                     }
+                }
+                Ok(rune_gpu::PollStatus::WaitSucceeded) => {
+                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.stop_requested || state.signal == Signal::Stopped {
+                        return;
+                    }
+                    match state.signal {
+                        Signal::Polling { rewake: true } => {
+                            state.signal = Signal::Polling { rewake: false };
+                        }
+                        Signal::Polling { rewake: false } => {}
+                        Signal::Idle | Signal::Pending | Signal::Stopped => unreachable!(),
+                    }
+                    drop(state);
+                    let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
                 }
                 Ok(_) => {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());

@@ -111,6 +111,44 @@ pub fn register_completion_wake(
     }
 }
 
+/// Waits up to `timeout` for the earliest in-flight GPU completion on Rune's native Vulkan
+/// backend (blocking without holding device/queue/submit/sync locks), or falls back to a
+/// non-blocking [`crate::health::poll`] on other backends.
+///
+/// Returns [`crate::PollStatus::WaitSucceeded`] when native Vulkan waited on a timeline semaphore
+/// or fence (either retiring a completion while newer work remains in flight or hitting `timeout`),
+/// signaling callers not to layer an additional sleep backoff on top.
+#[doc(hidden)]
+#[cfg_attr(
+    not(all(
+        any(target_os = "linux", target_os = "android"),
+        not(feature = "test-gpu-noop")
+    )),
+    allow(unused_variables)
+)]
+pub fn poll_or_wait_completion(
+    device: &crate::Device,
+    timeout: std::time::Duration,
+) -> Result<crate::PollStatus, crate::health::PollFailed> {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(feature = "test-gpu-noop")
+    ))]
+    {
+        crate::health::poll_using(
+            || crate::health::removed(device),
+            || device.wait_for_next_completion(timeout),
+        )
+    }
+    #[cfg(not(all(
+        any(target_os = "linux", target_os = "android"),
+        not(feature = "test-gpu-noop")
+    )))]
+    {
+        crate::health::poll(device, crate::PollType::Poll)
+    }
+}
+
 /// Returns how many Metal command buffers on `device` attached an event-driven completion wake
 /// handler. Always returns `0` on non-Metal or `test-gpu-noop` builds.
 #[doc(hidden)]
