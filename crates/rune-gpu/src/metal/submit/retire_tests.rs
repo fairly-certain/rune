@@ -14,6 +14,7 @@ const QUIET: Duration = Duration::from_millis(30);
 struct TestState {
     retired: u64,
     callbacks: VecDeque<(u64, Callback)>,
+    completed_times: VecDeque<(u64, Instant)>,
     running: usize,
     dispatch: Option<(ThreadId, u64)>,
 }
@@ -29,6 +30,7 @@ impl DispatchState for TestState {
         DispatchView {
             retired: self.retired,
             callbacks: &mut self.callbacks,
+            completed_times: &mut self.completed_times,
             running: &mut self.running,
             dispatch: &mut self.dispatch,
         }
@@ -809,4 +811,352 @@ fn device_probe_is_consistent_across_repeated_calls_on_first_enumerated_device()
     for info in metal::adapter_infos() {
         assert_eq!(info.driver, "rune metal");
     }
+}
+
+#[test]
+fn dispatch_exposes_exact_per_submission_completion_timestamps() {
+    let h = Harness::new(3);
+    let t1 = rune_core::time::now();
+    let t2 = t1 + Duration::from_millis(2);
+    let seen = Arc::new(Mutex::new(Vec::<(u64, Option<Instant>)>::new()));
+
+    {
+        let mut st = h.state.lock();
+        st.completed_times.push_back((1, t1));
+        st.completed_times.push_back((3, t2));
+    }
+
+    for (tag, serial) in [(10, 1), (11, 1), (20, 2), (30, 3)] {
+        let seen_cb = Arc::clone(&seen);
+        h.push_done(serial, move || {
+            seen_cb
+                .lock()
+                .push((tag, crate::completion_wake::current_completion_timestamp()));
+        });
+    }
+
+    h.dispatch();
+
+    assert_eq!(
+        *seen.lock(),
+        vec![
+            (10, Some(t1)),
+            (11, Some(t1)),
+            (20, None),
+            (30, Some(t2)),
+        ]
+    );
+    assert!(
+        h.state.lock().completed_times.is_empty(),
+        "completed_times must drain once callbacks dispatch"
+    );
+    assert_eq!(crate::completion_wake::current_completion_timestamp(), None);
+}
+
+#[test]
+fn held_completion_wake_arms_matching_serial_and_wakes_only_owner_on_flush() {
+    use crate::metal::{
+        device,
+        submit::{ArmedWakes, Held},
+    };
+
+    let Some(raw) = crate::metal::devices()
+        .into_iter()
+        .next()
+        .or_else(rune_objc::metal::create_system_default_device)
+    else {
+        return;
+    };
+    let caps = device::capabilities(&raw);
+    let desc = crate::types::DeviceDescriptor::default();
+    let Ok((dev, _queue)) = device::new(raw, caps, crate::types::Features::empty(), &desc) else {
+        return;
+    };
+    let shared = dev.shared;
+    let (armed_tx, armed_rx) = mpsc::channel();
+    let (wrong_tx, wrong_rx) = mpsc::channel();
+    let (global_tx, global_rx) = mpsc::channel();
+    let id = shared.completion_wakes.register(Arc::new(move || {
+        global_tx.send(()).ok();
+    }));
+
+    let Some(cb) = shared.command_buffer() else {
+        shared.completion_wakes.unregister(id);
+        return;
+    };
+    {
+        let mut st = shared.lock();
+        st.last += 1;
+        let value = st.last;
+        st.held = Some(Held {
+            cb,
+            value,
+            keep: Keep::default(),
+            has_external_wait: false,
+            armed_wakes: ArmedWakes::default(),
+        });
+        assert!(st.held.as_ref().unwrap().armed_wakes.is_empty());
+    }
+
+    // Wrong serial must not arm or invoke its callback.
+    assert!(!shared.arm_held_completion_wake(
+        999,
+        Box::new(move || {
+            wrong_tx.send(()).ok();
+        })
+    ));
+    assert!(wrong_rx.try_recv().is_err());
+
+    // Matching serial arms the owner's callback; flushing commits and fires both the owner's
+    // one-shot armed wake and the global completion-dirty notification.
+    let armed_tx2 = armed_tx.clone();
+    assert!(shared.arm_held_completion_wake(
+        1,
+        Box::new(move || {
+            armed_tx.send(1u8).ok();
+        })
+    ));
+    assert!(shared.arm_held_completion_wake(
+        1,
+        Box::new(move || {
+            armed_tx2.send(2u8).ok();
+        })
+    ));
+
+    shared.flush();
+    let mut fired = [
+        armed_rx.recv_timeout(BOUND).expect("first armed wake"),
+        armed_rx.recv_timeout(BOUND).expect("second armed wake"),
+    ];
+    fired.sort_unstable();
+    assert_eq!(fired, [1, 2]);
+    assert!(armed_rx.try_recv().is_err(), "armed wakes must fire at most once");
+    assert_eq!(global_rx.recv_timeout(BOUND), Ok(()));
+    assert!(wrong_rx.try_recv().is_err());
+    shared.wait_cbs_through(u64::MAX);
+    shared.retire_inner(true, true);
+    shared.completion_wakes.unregister(id);
+}
+
+#[test]
+fn held_drop_without_commit_fires_armed_wakes() {
+    use crate::metal::{
+        device,
+        submit::{ArmedWakes, Held},
+    };
+
+    let Some(raw) = crate::metal::devices()
+        .into_iter()
+        .next()
+        .or_else(rune_objc::metal::create_system_default_device)
+    else {
+        return;
+    };
+    let caps = device::capabilities(&raw);
+    let desc = crate::types::DeviceDescriptor::default();
+    let Ok((dev, _queue)) = device::new(raw, caps, crate::types::Features::empty(), &desc) else {
+        return;
+    };
+    let shared = dev.shared;
+    let Some(cb) = shared.command_buffer() else {
+        return;
+    };
+    let fired = Arc::new(AtomicUsize::new(0));
+    let fired_cb = Arc::clone(&fired);
+    let mut held = Held {
+        cb,
+        value: 1,
+        keep: Keep::default(),
+        has_external_wait: false,
+        armed_wakes: ArmedWakes::default(),
+    };
+    held.armed_wakes.push(Box::new(move || {
+        fired_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    drop(held);
+    assert_eq!(
+        fired.load(Ordering::SeqCst),
+        1,
+        "discarding Held without committing must still fire armed_wakes"
+    );
+}
+
+#[test]
+fn submit_direct_with_callbacks_binds_exact_serial_and_timestamp() {
+    use crate::metal::{compute::open_pass_encoder, device, encode::MetalEncoder};
+
+    let Some(raw) = crate::metal::devices()
+        .into_iter()
+        .next()
+        .or_else(rune_objc::metal::create_system_default_device)
+    else {
+        return;
+    };
+    let caps = device::capabilities(&raw);
+    let desc = crate::types::DeviceDescriptor::default();
+    let Ok((dev, queue)) = device::new(raw, caps, crate::types::Features::empty(), &desc) else {
+        return;
+    };
+    let shared = dev.shared;
+    // Register a listener so `commit_pending` attaches `addCompletedHandler:` and records
+    // `completed_at` for each committed command buffer.
+    let wake_id = shared.completion_wakes.register(Arc::new(|| {}));
+
+    let make_cb = || {
+        let mut enc = MetalEncoder::new(Arc::clone(&shared), None);
+        let _ = open_pass_encoder(
+            enc.rec(),
+            &shared,
+            Keep::default(),
+            None,
+            "test",
+            false,
+            |_cb| Some(()),
+        );
+        enc.finish_direct()
+    };
+
+    let events = Arc::new(Mutex::new(Vec::<(&'static str, Option<Instant>)>::new()));
+    let cb1 = make_cb();
+    let cb2 = make_cb();
+    let cb3 = make_cb();
+
+    let ev1_map = Arc::clone(&events);
+    let ev1_done = Arc::clone(&events);
+    let s1 = queue
+        .submit_direct_no_drain_with_callbacks(
+            cb1,
+            [Box::new(move |res: Result<(), crate::types::BufferAsyncError>| {
+                assert!(res.is_ok());
+                ev1_map.lock().push(("map1", None));
+            }) as BufferMapCallback],
+            [Box::new(move || {
+                ev1_done.lock().push((
+                    "done1",
+                    crate::completion_wake::current_completion_timestamp(),
+                ));
+            }) as crate::metal::submit::BoxSubmittedWorkDoneCallback],
+        )
+        .index;
+
+    let ev2_done = Arc::clone(&events);
+    let s2 = queue
+        .submit_direct_no_drain_with_callbacks(
+            cb2,
+            [],
+            [Box::new(move || {
+                ev2_done.lock().push((
+                    "done2",
+                    crate::completion_wake::current_completion_timestamp(),
+                ));
+            }) as crate::metal::submit::BoxSubmittedWorkDoneCallback],
+        )
+        .index;
+
+    // Advance `st.last` with a third submission before any retirement or dispatch occurs.
+    let s3 = queue.submit_direct_no_drain(cb3).index;
+    assert!(s1 < s2 && s2 < s3);
+
+    // Every callback must remain pinned to its own exact submission serial.
+    let registered_serials: Vec<u64> = shared
+        .lock()
+        .callbacks
+        .iter()
+        .map(|(serial, _)| *serial)
+        .collect();
+    assert_eq!(registered_serials, vec![s1, s1, s2]);
+
+    // Wait for Metal completion and retire without dispatching so we can stamp distinct timestamps.
+    let t1 = rune_core::time::now();
+    let t2 = t1 + Duration::from_millis(7);
+    shared.wait_cbs_through(s3);
+    shared.retire_inner(true, false);
+    {
+        let mut st = shared.lock();
+        st.completed_times.clear();
+        st.completed_times.push_back((s1, t1));
+        st.completed_times.push_back((s2, t2));
+    }
+
+    shared.dispatch();
+    assert_eq!(
+        *events.lock(),
+        vec![
+            ("map1", None),
+            ("done1", Some(t1)),
+            ("done2", Some(t2)),
+        ]
+    );
+    assert!(shared.lock().completed_times.is_empty());
+
+    // Multi-CB batch path: all maps precede all `work_done`, all are gated behind `batch_last`,
+    // and each `work_done` still resolves its originating CB's exact completion timestamp.
+    events.lock().clear();
+    let bcb1 = make_cb();
+    let bcb2 = make_cb();
+    let (bm1, bd1) = (Arc::clone(&events), Arc::clone(&events));
+    let (bm2, bd2) = (Arc::clone(&events), Arc::clone(&events));
+    let batch_last = queue
+        .submit_direct_batch_no_drain_with_callbacks([
+            (
+                bcb1,
+                [Box::new(move |res: Result<(), crate::types::BufferAsyncError>| {
+                    assert!(res.is_ok());
+                    bm1.lock().push(("b_map1", None));
+                }) as BufferMapCallback],
+                [Box::new(move || {
+                    bd1.lock().push((
+                        "b_done1",
+                        crate::completion_wake::current_completion_timestamp(),
+                    ));
+                }) as crate::metal::submit::BoxSubmittedWorkDoneCallback],
+            ),
+            (
+                bcb2,
+                [Box::new(move |res: Result<(), crate::types::BufferAsyncError>| {
+                    assert!(res.is_ok());
+                    bm2.lock().push(("b_map2", None));
+                }) as BufferMapCallback],
+                [Box::new(move || {
+                    bd2.lock().push((
+                        "b_done2",
+                        crate::completion_wake::current_completion_timestamp(),
+                    ));
+                }) as crate::metal::submit::BoxSubmittedWorkDoneCallback],
+            ),
+        ])
+        .index;
+    let bs1 = batch_last - 1;
+    let bs2 = batch_last;
+    let batch_serials: Vec<u64> = shared
+        .lock()
+        .callbacks
+        .iter()
+        .map(|(serial, _)| *serial)
+        .collect();
+    assert_eq!(batch_serials, vec![batch_last, batch_last, batch_last, batch_last]);
+
+    let bt1 = rune_core::time::now();
+    let bt2 = bt1 + Duration::from_millis(11);
+    shared.wait_cbs_through(batch_last);
+    shared.retire_inner(true, false);
+    {
+        let mut st = shared.lock();
+        st.completed_times.clear();
+        st.completed_times.push_back((bs1, bt1));
+        st.completed_times.push_back((bs2, bt2));
+    }
+
+    shared.dispatch();
+    assert_eq!(
+        *events.lock(),
+        vec![
+            ("b_map1", None),
+            ("b_map2", None),
+            ("b_done1", Some(bt1)),
+            ("b_done2", Some(bt2)),
+        ]
+    );
+    assert!(shared.lock().completed_times.is_empty());
+    shared.completion_wakes.unregister(wake_id);
 }

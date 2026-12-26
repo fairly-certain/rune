@@ -38,6 +38,15 @@ use rune_core::Blend;
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 include!("wgsl_gen.rs.inc");
 
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        all(target_vendor = "apple", feature = "metal-wgsl-compiler"),
+        all(not(target_vendor = "apple"), feature = "wgsl-compiler"),
+    )
+))]
+pub(super) const WGSL_SDR_NV12: &str = include_str!("video_sdr_nv12.wgsl");
+
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-surface")))]
 #[doc(hidden)]
 pub struct Building(std::convert::Infallible);
@@ -231,7 +240,12 @@ impl SurfaceRenderer {
 #[cfg(not(target_arch = "wasm32"))]
 type BuiltPipelines = (
     rune_gpu::RenderPipeline,
-    Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
+    Option<rune_gpu::RenderPipeline>,
+    Vec<(
+        rune_gpu::TextureFormat,
+        rune_gpu::RenderPipeline,
+        Option<rune_gpu::RenderPipeline>,
+    )>,
 );
 
 /// A renderer whose pipelines compile on a thread of their own (`SurfaceRenderer::build`),
@@ -316,6 +330,8 @@ struct Prepared {
     punch: bool,
     /// It was drawn inside an isolated layer, where a punch can't reach the window.
     isolated: std::sync::atomic::AtomicBool,
+    /// Eligible for the lean SDR NV12 1-tap passthrough pipeline (`video_sdr_nv12.wgsl`).
+    sdr_nv12_fast: bool,
 }
 
 // Metal has a small limit on live counter sample buffers. Keep one query set and lease
@@ -438,10 +454,12 @@ pub struct SurfaceRenderer {
     #[cfg(not(target_arch = "wasm32"))]
     queries_used: std::sync::atomic::AtomicBool,
     pipeline: rune_gpu::RenderPipeline,
+    fast_pipeline: Option<rune_gpu::RenderPipeline>,
     format: rune_gpu::TextureFormat,
     /// Active composition target format used for HDR headroom gating and `draw`.
     target_format: rune_gpu::TextureFormat,
     extra: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
+    fast_extra: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     additive: Option<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     layout: rune_gpu::BindGroupLayout,
     sampler: rune_gpu::Sampler,

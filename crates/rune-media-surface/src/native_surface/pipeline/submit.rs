@@ -258,7 +258,8 @@ impl SurfaceRenderer {
             // encoded into the same command buffer. Resolve after its completion fence; this
             // is timestamp metadata only, never a readback or wait on the video pixel path.
             encoder.on_submitted_work_done(move || {
-                let completed_at = rune_core::time::now();
+                let completed_at = rune_gpu::current_completion_timestamp()
+                    .unwrap_or_else(rune_core::time::now);
                 // The video render submission has finished on the GPU, so drop imported frame
                 // references now instead of holding pooled surfaces through timestamp readback.
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -269,7 +270,7 @@ impl SurfaceRenderer {
                 // resolves the times.
                 if queue.strong_count() == 0 {
                     for (s, mut t) in timings {
-                        t.completed_at = Some(completed_at);
+                        t.completed_at = Some(completed_at.max(t.submitted_at));
                         s.report(t);
                     }
                     return;
@@ -320,7 +321,7 @@ impl SurfaceRenderer {
                         // The sample pair must survive both GPU submissions and CPU mapping.
                         drop(queries);
                         for (s, mut t) in timings {
-                            t.completed_at = Some(completed_at);
+                            t.completed_at = Some(completed_at.max(t.submitted_at));
                             if let Some((a, b)) = times {
                                 t.gpu_start_seconds = Some(a);
                                 t.gpu_end_seconds = Some(b);
@@ -341,12 +342,14 @@ impl SurfaceRenderer {
             });
         } else {
             encoder.on_submitted_work_done(move || {
+                let completed_at = rune_gpu::current_completion_timestamp()
+                    .unwrap_or_else(rune_core::time::now);
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 drop(direct_sems);
                 drop(direct);
                 let timings: Vec<_> = frames.into_iter().map(|(s, _imported, t)| (s, t)).collect();
                 for (s, mut t) in timings {
-                    t.completed_at = Some(rune_core::time::now());
+                    t.completed_at = Some(completed_at.max(t.submitted_at));
                     s.report(t);
                 }
             });
@@ -361,7 +364,19 @@ impl SurfaceRenderer {
             windows::release_decoded(queue, &planes, value);
         }
         self.importer.advance_gen();
-        self.completion.wake();
+        if let Some(wake) = self.completion.try_begin_arm() {
+            let cancel = wake.clone();
+            if !rune_gpu::arm_held_completion_wake(
+                &self.device,
+                index.clone(),
+                Box::new(move || wake.wake_for_armed()),
+            ) {
+                cancel.cancel_arm();
+                self.completion.wake();
+            }
+        } else {
+            self.completion.wake();
+        }
         index
     }
 

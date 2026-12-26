@@ -18,7 +18,7 @@ use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
 use super::super::encode::{MAX_PASSES_PER_CB, clear_subresource, zero_shared_subresource};
 use super::super::resource::TextureRaw;
 use super::super::{Obj, Shared};
-use super::{Clears, Held, Keep, Pending, State, TextureUses, Uploads, completed};
+use super::{ArmedWakes, Clears, Held, Keep, Pending, State, TextureUses, Uploads, completed};
 
 /// Maximum uncompleted command buffers kept in flight ahead of a multi-buffer encoder chunk or
 /// rotated lazy-clear commit, preventing a single large submission from queuing dozens of buffers
@@ -213,24 +213,38 @@ impl Shared {
         unsafe {
             pending.cb.encode_signal_event(&self.event, pending.value);
         }
-        if self.completion_wakes.has_listeners() {
+        let has_armed = !pending.armed_wakes.is_empty();
+        if self.completion_wakes.has_listeners() || has_armed {
             #[cfg(not(feature = "test-gpu-noop"))]
             self.completion_wakes.record_attached_handler();
             let wakes = Arc::clone(&self.completion_wakes);
-            // Captures only `Arc<CompletionWakes>` (size/align <= 8), so closure align <= 16.
+            let completed_at = Arc::new(OnceLock::new());
+            let completed_at_cb = Arc::clone(&completed_at);
+            let armed_wakes = has_armed.then(|| {
+                Arc::new(rune_core::sync::Mutex::new(std::mem::take(
+                    &mut pending.armed_wakes,
+                )))
+            });
+            // Captures `Arc<CompletionWakes>`, `Arc<OnceLock<Instant>>`, and
+            // `Option<Arc<Mutex<ArmedWakes>>>` (all align 8 <= 16).
             let handler: RcBlock<dyn Fn(NonNull<MTLCommandBuffer>)> =
                 RcBlock::new(move |_cb: NonNull<MTLCommandBuffer>| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        completed_at_cb.set(rune_core::time::now()).ok();
                         wakes.notify();
+                        if let Some(armed) = &armed_wakes {
+                            let mut taken = std::mem::take(&mut *armed.lock());
+                            taken.fire_all();
+                        }
                     }))
                     .ok();
                 });
             // SAFETY: `pending.cb` has not been committed yet; Metal copies the `'static` block
-            // capturing only `Arc<CompletionWakes>` (`Send + Sync`, leaf lock only, never acquires
-            // `Shared::state`).
+            // capturing only `Send + Sync` leaf-lock/atomic state (never acquires `Shared::state`).
             unsafe {
                 pending.cb.add_completed_handler(handler.as_ptr());
             }
+            pending.completed_at = Some(completed_at);
         }
         // SAFETY: `pending.cb` has not been committed yet and all encoders and completion handlers
         // have been attached on this command buffer.
@@ -256,6 +270,8 @@ impl Shared {
                 keep,
                 drawable: None,
                 has_external_wait: false,
+                armed_wakes: ArmedWakes::default(),
+                completed_at: None,
             },
         );
     }
@@ -266,6 +282,7 @@ impl Shared {
             value,
             keep,
             has_external_wait,
+            armed_wakes,
         }) = st.held.take()
         {
             self.commit_pending(
@@ -276,6 +293,8 @@ impl Shared {
                     keep,
                     drawable: None,
                     has_external_wait,
+                    armed_wakes,
+                    completed_at: None,
                 },
             );
         }

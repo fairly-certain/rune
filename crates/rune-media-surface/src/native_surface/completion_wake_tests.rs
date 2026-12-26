@@ -344,3 +344,210 @@ fn wait_succeeded_skips_backoff_and_resets_tier_for_subsequent_poll() {
         ]
     );
 }
+
+#[test]
+fn armed_completion_wake_wakes_idle_worker_without_cancelling_retirement() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (polled_tx, polled_rx) = mpsc::channel();
+    let polls_for = polls.clone();
+    let worker = CompletionWorker::spawn_with(move || {
+        let n = polls_for.fetch_add(1, Ordering::SeqCst) + 1;
+        polled_tx.send(n).ok();
+        Ok(rune_gpu::PollStatus::QueueEmpty)
+    });
+    let waker = worker.waker();
+    assert!(worker.is_idle());
+
+    // Simulate an armed held drawable submission completing while the worker stayed parked in Idle.
+    waker.wake_for_callback();
+    assert_eq!(polled_rx.recv_timeout(WAIT_TIMEOUT), Ok(1));
+    waker.wait_idle();
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+    // An armed wake while polling with `exit_when_idle` must still drain and exit cleanly.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let polls2 = Arc::new(AtomicUsize::new(0));
+    let polls2_for = polls2.clone();
+    let worker2 = CompletionWorker::spawn_with(move || {
+        let n = polls2_for.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+            entered_tx.send(()).ok();
+            release_rx.recv().ok();
+        }
+        Ok(rune_gpu::PollStatus::QueueEmpty)
+    });
+    let waker2 = worker2.waker();
+    worker2.wake();
+    entered_rx.recv_timeout(WAIT_TIMEOUT).expect("worker2 entered poll");
+    assert!(!worker2.request_exit_when_idle());
+    waker2.wake_for_callback();
+    release_tx.send(()).ok();
+    waker2.wait_stopped();
+    assert_eq!(polls2.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn retire_when_idle_defers_while_armed_submission_pending_then_exits_after_drain() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (polled_tx, polled_rx) = mpsc::channel();
+    let polls_for = polls.clone();
+    let worker = CompletionWorker::spawn_with(move || {
+        let n = polls_for.fetch_add(1, Ordering::SeqCst) + 1;
+        polled_tx.send(n).ok();
+        Ok(rune_gpu::PollStatus::QueueEmpty)
+    });
+    let waker = worker.waker();
+    assert!(worker.is_idle());
+
+    // Exact race sequence: worker Idle -> arm submission -> retire_when_idle -> stays alive ->
+    // armed callback fires -> worker polls & drains -> retires cleanly.
+    assert!(worker.try_begin_arm());
+    assert!(
+        !worker.request_exit_when_idle(),
+        "retire_when_idle must defer while an armed submission is pending"
+    );
+    std::thread::sleep(Duration::from_millis(5));
+    assert!(!worker.is_stopped());
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+    waker.wake_for_armed();
+    assert_eq!(polled_rx.recv_timeout(WAIT_TIMEOUT), Ok(1));
+    waker.wait_stopped();
+    assert!(worker.is_stopped());
+    drop(worker);
+
+    // Back-to-back armed submissions: first drain returns to Idle while second stays armed;
+    // second drain exits cleanly.
+    let polls2 = Arc::new(AtomicUsize::new(0));
+    let (polled2_tx, polled2_rx) = mpsc::channel();
+    let polls2_for = polls2.clone();
+    let worker2 = CompletionWorker::spawn_with(move || {
+        let n = polls2_for.fetch_add(1, Ordering::SeqCst) + 1;
+        polled2_tx.send(n).ok();
+        Ok(rune_gpu::PollStatus::QueueEmpty)
+    });
+    let waker2 = worker2.waker();
+    assert!(worker2.try_begin_arm());
+    assert!(worker2.try_begin_arm());
+    assert!(!worker2.request_exit_when_idle());
+
+    waker2.wake_for_armed();
+    assert_eq!(polled2_rx.recv_timeout(WAIT_TIMEOUT), Ok(1));
+    waker2.wait_idle();
+    assert!(!worker2.is_stopped(), "worker must remain live until second armed wake drains");
+
+    waker2.wake_for_armed();
+    assert_eq!(polled2_rx.recv_timeout(WAIT_TIMEOUT), Ok(2));
+    waker2.wait_stopped();
+    assert!(worker2.is_stopped());
+    drop(worker2);
+
+    // Explicit stop() (device teardown/Drop) must still exit immediately even with armed_pending > 0.
+    let mut worker3 = CompletionWorker::spawn_with(|| Ok(rune_gpu::PollStatus::QueueEmpty));
+    assert!(worker3.try_begin_arm());
+    worker3.stop();
+    assert!(worker3.is_stopped());
+}
+
+#[test]
+fn armed_completion_wake_only_wakes_and_decrements_owning_worker() {
+    let worker_a = CompletionWorker::spawn_with(|| Ok(rune_gpu::PollStatus::QueueEmpty));
+    let worker_b = CompletionWorker::spawn_with(|| Ok(rune_gpu::PollStatus::QueueEmpty));
+    let wake_a = worker_a.waker();
+    let wake_b = worker_b.waker();
+
+    assert!(worker_a.is_idle());
+    assert!(worker_b.is_idle());
+    assert!(worker_a.try_begin_arm());
+    assert!(worker_b.try_begin_arm());
+    assert_eq!(worker_a.armed_pending(), 1);
+    assert_eq!(worker_b.armed_pending(), 1);
+
+    // Defer retirement on both workers while armed.
+    assert!(!worker_a.request_exit_when_idle());
+    assert!(!worker_b.request_exit_when_idle());
+
+    // Direct per-submission completion callback wakes ONLY Worker A; Worker B stays armed and Idle.
+    let on_a: Box<dyn FnOnce() + Send> = Box::new(move || wake_a.wake_for_armed());
+    on_a();
+    worker_a.waker().wait_stopped();
+    assert_eq!(worker_a.armed_pending(), 0);
+    assert!(worker_a.is_stopped());
+    assert_eq!(worker_b.armed_pending(), 1);
+    assert!(worker_b.is_idle());
+
+    // Completing Worker B's submission drains and stops Worker B cleanly.
+    let on_b: Box<dyn FnOnce() + Send> = Box::new(move || wake_b.wake_for_armed());
+    on_b();
+    worker_b.waker().wait_stopped();
+    assert_eq!(worker_b.armed_pending(), 0);
+    assert!(worker_b.is_stopped());
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+#[test]
+fn multi_worker_same_metal_device_isolates_armed_accounting() {
+    use crate::native_surface::pipeline::completion::Parked;
+
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions {
+        power_preference: rune_gpu::PowerPreference::default(),
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    })) else {
+        return;
+    };
+    let Ok((device, queue)) =
+        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let resolves = Arc::new(Parked::default());
+    let worker_a = CompletionWorker::spawn(device.clone(), resolves.clone());
+    let worker_b = CompletionWorker::spawn(device.clone(), resolves);
+    assert!(worker_a.try_begin_arm());
+    assert!(worker_b.try_begin_arm());
+
+    // Also register a third idle worker on the same device that is NOT armed on anything.
+    let worker_c = CompletionWorker::spawn(device.clone(), Arc::new(Parked::default()));
+    assert!(!worker_a.request_exit_when_idle());
+    assert!(!worker_b.request_exit_when_idle());
+
+    // Submit a real command buffer and notify the global registry (as an unrelated submission's
+    // `addCompletedHandler:` does). Neither Worker A nor Worker B may decrement `armed_pending`.
+    let enc = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor::default());
+    let cb = enc.finish();
+    let idx = queue.submit([cb]);
+    let _ = idx;
+    let _ = device.poll(rune_gpu::PollType::wait_indefinitely());
+
+    assert_eq!(
+        worker_a.armed_pending(),
+        1,
+        "unrelated GPU completion must not decrement Worker A's armed_pending"
+    );
+    assert_eq!(
+        worker_b.armed_pending(),
+        1,
+        "unrelated GPU completion must not decrement Worker B's armed_pending"
+    );
+    assert!(worker_a.is_idle());
+    assert!(worker_b.is_idle());
+    assert!(worker_c.is_idle());
+
+    // Firing Worker A's targeted armed wake leaves Worker B untouched.
+    let wa = worker_a.waker();
+    wa.wake_for_armed();
+    worker_a.waker().wait_stopped();
+    assert_eq!(worker_a.armed_pending(), 0);
+    assert_eq!(worker_b.armed_pending(), 1);
+    assert!(worker_b.is_idle());
+
+    let wb = worker_b.waker();
+    wb.wake_for_armed();
+    worker_b.waker().wait_stopped();
+    assert_eq!(worker_b.armed_pending(), 0);
+}
