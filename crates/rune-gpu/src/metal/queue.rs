@@ -10,7 +10,7 @@ use rune_objc::metal::MTLDrawable;
 use crate::lazy_init::{Effect, Event};
 use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, copy_range, is_full_mip, replace_texture, zero_shared_subresource};
 use super::resource::{BufferRaw, MetalBuffer};
-use super::submit::{FrameEntry, Held, Keep, Pending};
+use super::submit::{ArmedWakes, FrameEntry, Held, Keep, Pending};
 use super::surface::MetalOutput;
 use super::upload_ring::RING_MAX_SLICE;
 use super::write_check::{BufferSide, Span, check_write, check_write_buffer};
@@ -195,9 +195,9 @@ impl MetalQueue {
         );
     }
 
-    pub(super) fn present_direct(&self, output: &MetalOutput) {
-        let Some(drawable) = &output.drawable else { return };
-        let mtl_drawable: &MTLDrawable = drawable;
+    pub(super) fn present_direct(&self, output: &mut MetalOutput) {
+        let Some(drawable) = output.drawable.clone() else { return };
+        let mtl_drawable: &MTLDrawable = &drawable;
         let is_current = || {
             output
                 .present_gate
@@ -206,7 +206,11 @@ impl MetalQueue {
         };
         let wait_cb = {
             let mut st = self.0.lock();
-            let Held { cb, value, keep, has_external_wait } = match st.held.take() {
+            if !output.presented {
+                output.presented = true;
+                st.active_drawables = st.active_drawables.saturating_sub(1);
+            }
+            let Held { cb, value, keep, has_external_wait, armed_wakes } = match st.held.take() {
                 Some(held) => held,
                 None if !is_current() => return,
                 None => {
@@ -219,7 +223,7 @@ impl MetalQueue {
                     #[cfg(debug_assertions)]
                     cb.set_label(Some(&NSString::from_str("rune metal present")));
                     st.last += 1;
-                    Held { cb, value: st.last, keep: Keep::default(), has_external_wait: false }
+                    Held { cb, value: st.last, keep: Keep::default(), has_external_wait: false, armed_wakes: ArmedWakes::default() }
                 }
             };
             let wait_cb = if !output.transaction {
@@ -235,7 +239,18 @@ impl MetalQueue {
             };
             // Always commit and signal the shared-event fence even when presentation was skipped
             // so completion waiters never deadlock and `drawable` stays alive until the GPU ends.
-            self.0.commit_pending(&mut st, Pending { value, cb, keep, drawable: Some(drawable.clone()), has_external_wait });
+            self.0.commit_pending(
+                &mut st,
+                Pending {
+                    value,
+                    cb,
+                    keep,
+                    drawable: Some(drawable.clone()),
+                    has_external_wait,
+                    armed_wakes,
+                    completed_at: None,
+                },
+            );
             st.frames.push_back(FrameEntry {
                 surface_id: output.surface_id,
                 value,
@@ -262,16 +277,21 @@ impl MetalQueue {
         &self,
         cb: MetalCommandBuffer,
     ) -> crate::types::SubmissionIndex {
-        let mut st = self.0.lock();
-        self.0.flush_held(&mut st);
-        self.0.commit_clears(&mut st);
-        self.0.commit_uploads(&mut st);
+        self.submit_direct_no_drain_with_callbacks(cb, [], [])
+    }
+
+    /// Commits a recorded command buffer and any queued clears/uploads while holding `st`,
+    /// returning the assigned submission serial (`st.last`).
+    fn commit_recorded_locked(&self, st: &mut super::submit::State, cb: MetalCommandBuffer) -> u64 {
+        self.0.flush_held(st);
+        self.0.commit_clears(st);
+        self.0.commit_uploads(st);
         if let Some(mut recorded) = cb.take() {
-            self.0.flush_held(&mut st);
+            self.0.flush_held(st);
             let drawable = recorded.drawable;
             let has_external_wait = recorded.has_external_wait;
             if recorded.has_pending_cpu_zeroes() {
-                self.0.prepare_pending_cpu_zeroes(&mut st, recorded.drain_pending_cpu_zeroes());
+                self.0.prepare_pending_cpu_zeroes(st, recorded.drain_pending_cpu_zeroes());
             }
             recorded.commit_pending_inits();
             recorded.commit_pending_discards();
@@ -280,18 +300,20 @@ impl MetalQueue {
                 && !recorded.prior_cbs.iter().any(|(_, prior_wait)| *prior_wait);
             for (prior_cb, prior_wait) in recorded.prior_cbs.drain(..) {
                 if pace_chunks {
-                    self.0.pace_chunk_commits(&st);
+                    self.0.pace_chunk_commits(st);
                 }
                 st.last += 1;
                 let value = st.last;
                 self.0.commit_pending(
-                    &mut st,
+                    st,
                     Pending {
                         value,
                         cb: prior_cb,
                         keep: Keep::default(),
                         drawable: None,
                         has_external_wait: prior_wait,
+                        armed_wakes: ArmedWakes::default(),
+                        completed_at: None,
                     },
                 );
             }
@@ -300,16 +322,96 @@ impl MetalQueue {
             let value = st.last;
             keep.stamp_submit_with_pool(value, Some(&self.0.pool));
             if pace_chunks {
-                self.0.pace_chunk_commits(&st);
+                self.0.pace_chunk_commits(st);
             }
-            if drawable {
-                st.held = Some(Held { cb: raw_cb, value, keep, has_external_wait });
+            if drawable && st.active_drawables > 0 {
+                st.held = Some(Held {
+                    cb: raw_cb,
+                    value,
+                    keep,
+                    has_external_wait,
+                    armed_wakes: ArmedWakes::default(),
+                });
                 self.0.trim.record_submit(value);
             } else {
-                self.0.commit_pending(&mut st, Pending { value, cb: raw_cb, keep, drawable: None, has_external_wait });
+                self.0.commit_pending(
+                    st,
+                    Pending {
+                        value,
+                        cb: raw_cb,
+                        keep,
+                        drawable: None,
+                        has_external_wait,
+                        armed_wakes: ArmedWakes::default(),
+                        completed_at: None,
+                    },
+                );
             }
         }
-        crate::types::SubmissionIndex::new(st.last)
+        st.last
+    }
+
+    /// Commits `cb` and any queued clears/uploads without retiring or dispatching pending
+    /// callbacks, registering `map_callbacks` (strictly first) and `work_done` against `cb`'s
+    /// exact submission serial under the same `Shared::state` lock.
+    pub(crate) fn submit_direct_no_drain_with_callbacks(
+        &self,
+        cb: MetalCommandBuffer,
+        map_callbacks: impl IntoIterator<Item = super::submit::BufferMapCallback>,
+        work_done: impl IntoIterator<Item = super::submit::BoxSubmittedWorkDoneCallback>,
+    ) -> crate::types::SubmissionIndex {
+        let mut st = self.0.lock();
+        let serial = self.commit_recorded_locked(&mut st, cb);
+        for map_cb in map_callbacks {
+            st.callbacks.push_back((serial, super::submit::Callback::Map(map_cb)));
+        }
+        for done in work_done {
+            st.callbacks.push_back((serial, super::submit::Callback::Done(done)));
+        }
+        crate::types::SubmissionIndex::new(serial)
+    }
+
+    /// Commits an entire multi-CB batch and registers all deferred map callbacks strictly before
+    /// all `work_done` callbacks under ONE single `Shared::state` lock so no concurrent poll can
+    /// observe a half-committed batch or dispatch `work_done_1` ahead of `map_2`.
+    ///
+    /// All batch callbacks are gated behind the batch's final serial (`batch_last`), while each
+    /// `work_done` callback retains its originating CB's exact submission serial for
+    /// `current_completion_timestamp()`.
+    pub(crate) fn submit_direct_batch_no_drain_with_callbacks<M, D>(
+        &self,
+        batch: impl IntoIterator<Item = (MetalCommandBuffer, M, D)>,
+    ) -> crate::types::SubmissionIndex
+    where
+        M: IntoIterator<Item = super::submit::BufferMapCallback>,
+        D: IntoIterator<Item = super::submit::BoxSubmittedWorkDoneCallback>,
+    {
+        let mut st = self.0.lock();
+        let mut all_maps: rune_alloc::SmallBuf<super::submit::BufferMapCallback, 4> =
+            rune_alloc::SmallBuf::new();
+        let mut all_done: rune_alloc::SmallBuf<(u64, super::submit::BoxSubmittedWorkDoneCallback), 4> =
+            rune_alloc::SmallBuf::new();
+        for (cb, maps, dones) in batch {
+            let serial = self.commit_recorded_locked(&mut st, cb);
+            all_maps.extend(maps);
+            for done in dones {
+                all_done.push((serial, done));
+            }
+        }
+        let batch_last = st.last;
+        for map_cb in all_maps {
+            st.callbacks
+                .push_back((batch_last, super::submit::Callback::Map(map_cb)));
+        }
+        for (time_serial, done) in all_done {
+            let cb = if time_serial == batch_last {
+                super::submit::Callback::Done(done)
+            } else {
+                super::submit::Callback::DoneAt(done, time_serial)
+            };
+            st.callbacks.push_back((batch_last, cb));
+        }
+        crate::types::SubmissionIndex::new(batch_last)
     }
 
     /// Retires completed command buffers, dispatches pending callbacks, and trims idle spares.

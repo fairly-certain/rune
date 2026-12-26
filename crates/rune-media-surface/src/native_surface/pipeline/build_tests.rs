@@ -208,7 +208,7 @@ fn finish_tags_punch_building_format_and_prepare_matches_target_format() {
     let primary_pipe = SurfaceRenderer::pipeline(&gpu.device, &layout, primary, rune_core::Blend::SourceOver);
     let (built_tx, built_rx) = std::sync::mpsc::sync_channel(1);
     let (_punch_tx, punch_rx) = std::sync::mpsc::sync_channel(1);
-    built_tx.send((primary_pipe, Vec::new())).unwrap();
+    built_tx.send((primary_pipe, None, Vec::new())).unwrap();
     let building = Building {
         format: primary,
         extra_formats: Vec::new(),

@@ -311,23 +311,76 @@ impl Queue {
             self.0.0.report(ErrorFilter::Validation, MAPPED_SUBMIT_ERR.into());
             return SubmissionIndex::new(0);
         }
-        let raw = first.raw.take().expect("CommandBuffer not dropped");
         let deferred_maps = core::mem::take(&mut first.deferred_maps);
-        let work_done = core::mem::take(&mut first.work_done);
-        let last = self.0.submit_direct_no_drain(raw);
-        drop(first);
-        for (buf, mode, range, map_cb) in deferred_maps {
+        let mut same_device_maps: SmallBuf<_, INLINE_SUBMIT_BATCH> = SmallBuf::new();
+        let mut foreign_maps: SmallBuf<_, INLINE_SUBMIT_BATCH> = SmallBuf::new();
+        for item in deferred_maps {
+            if Arc::ptr_eq(&item.0.raw.shared, &self.0.0) {
+                same_device_maps.push(item);
+            } else {
+                foreign_maps.push(item);
+            }
+        }
+        // Process foreign-device maps unlocked BEFORE preparing same-device maps or publishing
+        // `work_done` so synchronously failing foreign maps cannot race `work_done`.
+        let ran_foreign = !foreign_maps.is_empty();
+        for (buf, mode, range, map_cb) in foreign_maps {
             buf.slice(range).map_async(mode, map_cb);
         }
-        for done in work_done {
-            self.0.0.after(Callback::Done(done));
+        if ran_foreign && first.used_buffers.iter().any(|m| m.is_mapped_or_pending()) {
+            first.work_done.clear();
+            drop(first);
+            for (_, _, _, map_cb) in same_device_maps {
+                map_cb(Err(BufferAsyncError));
+            }
+            self.0.0.report(ErrorFilter::Validation, MAPPED_SUBMIT_ERR.into());
+            return SubmissionIndex::new(0);
         }
+        let mut ready_maps: SmallBuf<super::resources::PreparedDeferredMap, INLINE_SUBMIT_BATCH> =
+            SmallBuf::new();
+        let mut failed_maps: SmallBuf<_, INLINE_SUBMIT_BATCH> = SmallBuf::new();
+        for (buf, mode, range, map_cb) in same_device_maps {
+            match buf.slice(range).prepare_deferred_map(mode, map_cb) {
+                Ok(prepared) => ready_maps.push(prepared),
+                Err(cb) => failed_maps.push(cb),
+            }
+        }
+        // Invoke failed deferred map callbacks synchronously BEFORE acquiring `Shared::lock()`,
+        // committing, or publishing `work_done` so they never race with `work_done`.
+        let ran_failed = !failed_maps.is_empty();
+        for map_cb in failed_maps {
+            map_cb(Err(BufferAsyncError));
+        }
+        if ran_failed
+            && first.used_buffers.iter().any(|m| {
+                match ready_maps.iter().find(|r| r.matches_tracker(m)) {
+                    Some(ready) => ready.was_mutated_reentrantly(),
+                    None => m.is_mapped_or_pending(),
+                }
+            })
+        {
+            first.work_done.clear();
+            drop(first);
+            for prepared in ready_maps {
+                prepared.cancel();
+            }
+            self.0.0.report(ErrorFilter::Validation, MAPPED_SUBMIT_ERR.into());
+            return SubmissionIndex::new(0);
+        }
+        let raw = first.raw.take().expect("CommandBuffer not dropped");
+        let work_done = core::mem::take(&mut first.work_done);
+        let ready_cbs: SmallBuf<_, INLINE_SUBMIT_BATCH> =
+            ready_maps.into_iter().map(super::resources::PreparedDeferredMap::into_callback).collect();
+        let last = self
+            .0
+            .submit_direct_no_drain_with_callbacks(raw, ready_cbs, work_done);
+        drop(first);
         self.0.drain_callbacks();
         last
     }
 
     #[inline(never)]
-    fn submit_batch(&self, batch: SmallBuf<CommandBuffer, INLINE_SUBMIT_BATCH>) -> SubmissionIndex {
+    fn submit_batch(&self, mut batch: SmallBuf<CommandBuffer, INLINE_SUBMIT_BATCH>) -> SubmissionIndex {
         if batch
             .iter()
             .any(|cb| cb.used_buffers.iter().any(|m| m.is_mapped_or_pending()))
@@ -346,23 +399,105 @@ impl Queue {
             return SubmissionIndex::new(0);
         }
 
-        let mut last = SubmissionIndex::new(0);
-        let mut deferred_maps: SmallBuf<_, INLINE_SUBMIT_BATCH> = SmallBuf::new();
-        let mut work_done: SmallBuf<_, INLINE_SUBMIT_BATCH> = SmallBuf::new();
-        for mut cb in batch {
-            let raw = cb.raw.take().expect("CommandBuffer not dropped");
-            last = self.0.submit_direct_no_drain(raw);
-            deferred_maps.extend(core::mem::take(&mut cb.deferred_maps));
-            work_done.extend(core::mem::take(&mut cb.work_done));
+        let mut foreign_maps: SmallBuf<_, INLINE_SUBMIT_BATCH> = SmallBuf::new();
+        let mut same_device_per_cb: SmallBuf<SmallBuf<_, INLINE_SUBMIT_BATCH>, INLINE_SUBMIT_BATCH> =
+            SmallBuf::with_capacity(batch.len());
+        for cb in &mut batch {
+            let deferred_maps = core::mem::take(&mut cb.deferred_maps);
+            let mut same: SmallBuf<_, INLINE_SUBMIT_BATCH> = SmallBuf::new();
+            for item in deferred_maps {
+                if Arc::ptr_eq(&item.0.raw.shared, &self.0.0) {
+                    same.push(item);
+                } else {
+                    foreign_maps.push(item);
+                }
+            }
+            same_device_per_cb.push(same);
         }
-        // Schedule deferred maps strictly before `work_done` after every CB commits, then drain
-        // once so no callback can re-enter mid-batch and map callbacks finish ahead of `work_done`.
-        for (buf, mode, range, map_cb) in deferred_maps {
+        let ran_foreign = !foreign_maps.is_empty();
+        for (buf, mode, range, map_cb) in foreign_maps {
             buf.slice(range).map_async(mode, map_cb);
         }
-        for done in work_done {
-            self.0.0.after(Callback::Done(done));
+        if ran_foreign
+            && batch
+                .iter()
+                .any(|cb| cb.used_buffers.iter().any(|m| m.is_mapped_or_pending()))
+        {
+            for mut cb in batch {
+                cb.work_done.clear();
+                drop(cb);
+            }
+            for same in same_device_per_cb {
+                for (_, _, _, map_cb) in same {
+                    map_cb(Err(BufferAsyncError));
+                }
+            }
+            self.0.0.report(ErrorFilter::Validation, MAPPED_SUBMIT_ERR.into());
+            return SubmissionIndex::new(0);
         }
+
+        let mut failed_maps: SmallBuf<_, INLINE_SUBMIT_BATCH> = SmallBuf::new();
+        let mut ready_per_cb: SmallBuf<
+            SmallBuf<super::resources::PreparedDeferredMap, INLINE_SUBMIT_BATCH>,
+            INLINE_SUBMIT_BATCH,
+        > = SmallBuf::with_capacity(batch.len());
+        for same in same_device_per_cb {
+            let mut ready: SmallBuf<_, INLINE_SUBMIT_BATCH> = SmallBuf::new();
+            for (buf, mode, range, map_cb) in same {
+                match buf.slice(range).prepare_deferred_map(mode, map_cb) {
+                    Ok(prepared) => ready.push(prepared),
+                    Err(cb) => failed_maps.push(cb),
+                }
+            }
+            ready_per_cb.push(ready);
+        }
+        // Invoke failed deferred map callbacks synchronously BEFORE acquiring `Shared::lock()`,
+        // committing any CB, or publishing `work_done` so they never race with `work_done`.
+        let ran_failed = !failed_maps.is_empty();
+        for map_cb in failed_maps {
+            map_cb(Err(BufferAsyncError));
+        }
+        if ran_failed
+            && batch.iter().any(|cb| {
+                cb.used_buffers.iter().any(|m| {
+                    match ready_per_cb
+                        .iter()
+                        .flat_map(|r| r.iter())
+                        .find(|r| r.matches_tracker(m))
+                    {
+                        Some(ready) => ready.was_mutated_reentrantly(),
+                        None => m.is_mapped_or_pending(),
+                    }
+                })
+            })
+        {
+            for mut cb in batch {
+                cb.work_done.clear();
+                drop(cb);
+            }
+            for ready in ready_per_cb {
+                for prepared in ready {
+                    prepared.cancel();
+                }
+            }
+            self.0.0.report(ErrorFilter::Validation, MAPPED_SUBMIT_ERR.into());
+            return SubmissionIndex::new(0);
+        }
+
+        let mut prepared_batch: SmallBuf<_, INLINE_SUBMIT_BATCH> =
+            SmallBuf::with_capacity(batch.len());
+        for (mut cb, ready) in batch.into_iter().zip(ready_per_cb) {
+            let raw = cb.raw.take().expect("CommandBuffer not dropped");
+            let work_done = core::mem::take(&mut cb.work_done);
+            let ready_cbs: SmallBuf<_, INLINE_SUBMIT_BATCH> =
+                ready.into_iter().map(super::resources::PreparedDeferredMap::into_callback).collect();
+            prepared_batch.push((raw, ready_cbs, work_done));
+        }
+        // Commit the entire batch and register all deferred maps strictly before all `work_done`
+        // callbacks under a single `Shared::lock()`, then drain once.
+        let last = self
+            .0
+            .submit_direct_batch_no_drain_with_callbacks(prepared_batch);
         self.0.drain_callbacks();
         last
     }
@@ -420,8 +555,8 @@ impl SurfaceTexture {
     /// Presents this drawable via the native Metal queue (`MTLCommandBuffer::presentDrawable:`
     /// or synchronous Core Animation transaction).
     pub fn present(mut self) {
-        if let (Some(queue), Some(output)) = (self.queue.take(), self.output.take()) {
-            queue.present_direct(&output);
+        if let (Some(queue), Some(mut output)) = (self.queue.take(), self.output.take()) {
+            queue.present_direct(&mut output);
         }
     }
 }

@@ -21,8 +21,12 @@ enum Signal {
 
 struct WorkerState {
     signal: Signal,
+    /// Number of submitted GPU command buffers whose `addCompletedHandler:` wake was armed via
+    /// [`CompletionSlot::try_begin_arm`] and has not yet fired. Defers `exit_when_idle` while
+    /// non-zero so an empty frame cannot retire the worker before an armed final frame completes.
+    armed_pending: usize,
     /// When true, the worker exits cleanly instead of parking in `Signal::Idle` once the current
-    /// poll observes `PollStatus::QueueEmpty` with no pending rewake.
+    /// poll observes `PollStatus::QueueEmpty` with no pending rewake and `armed_pending == 0`.
     exit_when_idle: bool,
     /// When true, immediate shutdown was requested (or the worker is unwinding/exiting); `run_loop`
     /// returns promptly and only `ExitGuard::drop` transitions `signal` to `Signal::Stopped` after
@@ -45,14 +49,26 @@ pub(crate) struct CompletionWake {
 impl CompletionWake {
     /// Wakes the completion worker for a new submission, cancelling any pending idle retirement.
     pub(crate) fn wake(&self) {
-        self.wake_inner(true);
+        self.wake_inner(true, false);
     }
 
     /// Wakes the completion worker from an in-flight GPU completion callback (e.g. a deferred
     /// timestamp resolve) so it drains the follow-up work WITHOUT cancelling a pending
     /// `exit_when_idle` retirement request.
     pub(crate) fn wake_for_callback(&self) {
-        self.wake_inner(false);
+        self.wake_inner(false, false);
+    }
+
+    /// Consumes one armed GPU submission wake (from Metal's `addCompletedHandler:`) and wakes the
+    /// worker even from `Signal::Idle` WITHOUT cancelling a pending `exit_when_idle` retirement.
+    pub(crate) fn wake_for_armed(&self) {
+        self.wake_inner(false, true);
+    }
+
+    /// Reverts a preceding `try_begin_arm` when `arm_held_completion_wake` returned `false`.
+    pub(crate) fn cancel_arm(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.armed_pending = state.armed_pending.saturating_sub(1);
     }
 
     /// Wakes an actively polling worker (e.g. from Metal's `addCompletedHandler:`) so it exits
@@ -69,8 +85,11 @@ impl CompletionWake {
         }
     }
 
-    fn wake_inner(&self, clear_exit: bool) {
+    fn wake_inner(&self, clear_exit: bool, consume_arm: bool) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if consume_arm {
+            state.armed_pending = state.armed_pending.saturating_sub(1);
+        }
         if state.stop_requested {
             return;
         }
@@ -252,6 +271,7 @@ impl CompletionWorker {
         let shared = Arc::new(Shared {
             state: Mutex::new(WorkerState {
                 signal: Signal::Idle,
+                armed_pending: 0,
                 exit_when_idle: false,
                 stop_requested: false,
             }),
@@ -259,13 +279,12 @@ impl CompletionWorker {
         });
         // Register synchronously before spawning so any `commit_pending` immediately after
         // `CompletionSlot::wake()` (e.g. `Queue::present`) already observes the listener.
-        let wake_cb: Arc<dyn Fn() + Send + Sync> = {
+        let wake_guard = {
             let wake = CompletionWake {
                 shared: shared.clone(),
             };
-            Arc::new(move || wake.wake_if_active())
+            rune_gpu::register_completion_wake(&device, Arc::new(move || wake.wake_if_active()))
         };
-        let wake_guard = rune_gpu::register_completion_wake(&device, wake_cb);
         Self::spawn_with_shared(
             shared,
             wake_guard,
@@ -296,6 +315,7 @@ impl CompletionWorker {
         let shared = Arc::new(Shared {
             state: Mutex::new(WorkerState {
                 signal: Signal::Idle,
+                armed_pending: 0,
                 exit_when_idle: false,
                 stop_requested: false,
             }),
@@ -314,6 +334,7 @@ impl CompletionWorker {
         let shared = Arc::new(Shared {
             state: Mutex::new(WorkerState {
                 signal: Signal::Idle,
+                armed_pending: 0,
                 exit_when_idle: false,
                 stop_requested: false,
             }),
@@ -358,6 +379,7 @@ impl CompletionWorker {
         let shared = Arc::new(Shared {
             state: Mutex::new(WorkerState {
                 signal: Signal::Idle,
+                armed_pending: 0,
                 exit_when_idle: false,
                 stop_requested: false,
             }),
@@ -446,6 +468,26 @@ impl CompletionWorker {
         true
     }
 
+    /// Records a pending armed GPU completion before calling `arm_held_completion_wake`, preventing
+    /// `retire_when_idle` from exiting the worker in the window before Metal completes. Returns
+    /// `false` if the worker is stopping/stopped (caller should fall back to `wake()`).
+    pub(crate) fn try_begin_arm(&self) -> bool {
+        let mut state = self
+            .wake
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.stop_requested || state.signal == Signal::Stopped {
+            return false;
+        }
+        let Some(next) = state.armed_pending.checked_add(1) else {
+            return false;
+        };
+        state.armed_pending = next;
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
         self.wake
@@ -455,6 +497,16 @@ impl CompletionWorker {
             .unwrap_or_else(|e| e.into_inner())
             .signal
             == Signal::Idle
+    }
+
+    #[cfg(test)]
+    pub(crate) fn armed_pending(&self) -> usize {
+        self.wake
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .armed_pending
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -477,8 +529,9 @@ impl CompletionWorker {
         state.stop_requested || state.signal == Signal::Stopped
     }
 
-    /// Requests immediate exit for an idle/stopped worker (returning `true` so the caller can
-    /// stop/join it without blocking), or marks an active worker to exit once its queue drains.
+    /// Requests immediate exit for an idle/stopped worker with no armed submissions pending
+    /// (returning `true` so the caller can stop/join it without blocking), or marks the worker to
+    /// exit once its active poll and all armed submissions drain.
     pub(crate) fn request_exit_when_idle(&self) -> bool {
         let mut state = self
             .wake
@@ -490,12 +543,12 @@ impl CompletionWorker {
             return true;
         }
         match state.signal {
-            Signal::Idle => {
+            Signal::Idle if state.armed_pending == 0 => {
                 state.stop_requested = true;
                 self.wake.shared.condvar.notify_all();
                 true
             }
-            Signal::Pending | Signal::Polling { .. } => {
+            Signal::Idle | Signal::Pending | Signal::Polling { .. } => {
                 state.exit_when_idle = true;
                 false
             }
@@ -629,6 +682,15 @@ impl CompletionSlot {
         prepare_slot(&self.worker, || {
             CompletionWorker::spawn(self.device.clone(), self.resolves.clone())
         });
+    }
+
+    /// Records a pending armed GPU completion and returns the exact owning worker's
+    /// [`CompletionWake`] handle so `arm_held_completion_wake` wakes only this worker when the
+    /// armed command buffer completes.
+    pub(crate) fn try_begin_arm(&self) -> Option<CompletionWake> {
+        let slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let worker = slot.as_ref()?;
+        worker.try_begin_arm().then(|| worker.waker())
     }
 
     pub(crate) fn wake(&self) {
@@ -830,7 +892,7 @@ fn run_loop(
                             let _ = step_backoff(&mut backoff, BackoffEvent::Reset);
                         }
                         Signal::Polling { rewake: false } => {
-                            if state.exit_when_idle {
+                            if state.exit_when_idle && state.armed_pending == 0 {
                                 state.stop_requested = true;
                                 return;
                             }

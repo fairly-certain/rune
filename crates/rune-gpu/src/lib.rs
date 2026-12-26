@@ -125,8 +125,8 @@ pub use compact_wide_color::{
 };
 #[doc(hidden)]
 pub use completion_wake::{
-    CompletionWakeGuard, completion_wake_attached_count, poll_or_wait_completion,
-    register_completion_wake,
+    CompletionWakeGuard, arm_held_completion_wake, completion_wake_attached_count,
+    current_completion_timestamp, poll_or_wait_completion, register_completion_wake,
 };
 pub use bundle::{
     RenderBundle, RenderBundleDepthStencil, RenderBundleDescriptor, RenderBundleEncoder,

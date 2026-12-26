@@ -137,6 +137,8 @@ pub(crate) struct MetalOutput {
     /// The layer's `presentsWithTransaction` when the drawable was acquired.
     pub(super) transaction: bool,
     pub(super) surface_id: u64,
+    /// Set by `MetalQueue::present_direct` once it has taken `st.held` for this drawable.
+    pub(super) presented: bool,
     shared: Option<Arc<Shared>>,
     /// Surface's checked-out drawable counter, decremented on drop after `drawable` is released
     /// (and, on present, after `MetalQueue::present` has pushed the submission to `Shared::frames`).
@@ -147,6 +149,17 @@ pub(crate) struct MetalOutput {
 
 impl Drop for MetalOutput {
     fn drop(&mut self) {
+        // Decrement `active_drawables` and flush any still-held drawable command buffer atomically
+        // under `Shared::lock()` if this drawable is dropped unpresented so neither a pre-submit
+        // nor post-submit drop can ever strand `st.held` or its armed completion wakes.
+        if self.drawable.is_some()
+            && !self.presented
+            && let Some(shared) = self.shared.take()
+        {
+            let mut st = shared.lock();
+            st.active_drawables = st.active_drawables.saturating_sub(1);
+            shared.flush_held(&mut st);
+        }
         // Release the `CAMetalDrawable` ref before decrementing `acquired_drawables` so a
         // concurrent `set_frame_latency(1)` observing `0` never races with a held drawable.
         let _ = self.drawable.take();
@@ -596,6 +609,7 @@ impl MetalSurface {
                     drawable: None,
                     transaction: false,
                     surface_id,
+                    presented: false,
                     shared,
                     acquired_drawables: None,
                     present_gate: None,
@@ -668,11 +682,15 @@ impl MetalSurface {
             return none(crate::types::SurfaceStatus::Timeout, shared);
         };
         self.acquired_drawables.fetch_add(1, Ordering::AcqRel);
+        if let Some(shared) = &shared {
+            shared.lock().active_drawables += 1;
+        }
         let output_transaction = self.layer.presents_with_transaction();
         let output = MetalOutput {
             drawable: Some(drawable),
             transaction: output_transaction,
             surface_id,
+            presented: false,
             shared: shared.clone(),
             acquired_drawables: Some(Arc::clone(&self.acquired_drawables)),
             present_gate: Some((Arc::clone(&self.present_gate), present_generation)),
@@ -776,5 +794,209 @@ pub fn set_surface_off_main_lease(surface: &crate::Surface<'_>, active: bool) ->
     {
         let _ = (surface, active);
         false
+    }
+}
+
+#[cfg(all(test, not(feature = "test-gpu-noop")))]
+mod tests {
+    use super::*;
+    use crate::metal::device;
+    use crate::metal::submit::{ArmedWakes, Held, Keep};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn dropping_unpresented_output_flushes_held_cb_and_fires_armed_wake() {
+        let Some(raw) = crate::metal::devices()
+            .into_iter()
+            .next()
+            .or_else(rune_objc::metal::create_system_default_device)
+        else {
+            return;
+        };
+        let caps = device::capabilities(&raw);
+        let desc = crate::types::DeviceDescriptor::default();
+        let Ok((dev, _queue)) = device::new(raw, caps, crate::types::Features::empty(), &desc)
+        else {
+            return;
+        };
+        let shared = dev.shared;
+        let Some(cb) = shared.command_buffer() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut st = shared.lock();
+            st.last += 1;
+            let value = st.last;
+            let mut armed_wakes = ArmedWakes::default();
+            armed_wakes.push(Box::new(move || {
+                tx.send(()).ok();
+            }));
+            st.held = Some(Held {
+                cb,
+                value,
+                keep: Keep::default(),
+                has_external_wait: false,
+                armed_wakes,
+            });
+        }
+
+        // Obtain a real drawable from a headless CAMetalLayer if available.
+        let layer = CAMetalLayer::new();
+        layer.set_device(Some(&shared.device));
+        layer.set_drawable_size(CGSize::new(4.0, 4.0));
+        let Some(drawable) = autoreleasepool(|| layer.next_drawable()) else {
+            shared.flush();
+            return;
+        };
+        let acquired = Arc::new(AtomicUsize::new(1));
+        let output = MetalOutput {
+            drawable: Some(drawable),
+            transaction: false,
+            surface_id: 1,
+            presented: false,
+            shared: Some(Arc::clone(&shared)),
+            acquired_drawables: Some(Arc::clone(&acquired)),
+            present_gate: None,
+        };
+
+        assert!(shared.lock().held.is_some());
+        drop(output);
+        assert!(
+            shared.lock().held.is_none(),
+            "dropping an unpresented MetalOutput must flush st.held"
+        );
+        assert_eq!(acquired.load(Ordering::Acquire), 0);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(()),
+            "flushed held CB must complete and fire its armed wake"
+        );
+        let _ = shared.poll(crate::types::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+    }
+
+    #[test]
+    fn dropping_presented_output_does_not_flush_unrelated_held_cb() {
+        let Some(raw) = crate::metal::devices()
+            .into_iter()
+            .next()
+            .or_else(rune_objc::metal::create_system_default_device)
+        else {
+            return;
+        };
+        let caps = device::capabilities(&raw);
+        let desc = crate::types::DeviceDescriptor::default();
+        let Ok((dev, _queue)) = device::new(raw, caps, crate::types::Features::empty(), &desc)
+        else {
+            return;
+        };
+        let shared = dev.shared;
+        let Some(cb) = shared.command_buffer() else {
+            return;
+        };
+        {
+            let mut st = shared.lock();
+            st.last += 1;
+            st.held = Some(Held {
+                cb,
+                value: st.last,
+                keep: Keep::default(),
+                has_external_wait: false,
+                armed_wakes: ArmedWakes::default(),
+            });
+        }
+        let layer = CAMetalLayer::new();
+        layer.set_device(Some(&shared.device));
+        layer.set_drawable_size(CGSize::new(4.0, 4.0));
+        let Some(drawable) = autoreleasepool(|| layer.next_drawable()) else {
+            shared.flush();
+            return;
+        };
+        let output = MetalOutput {
+            drawable: Some(drawable),
+            transaction: false,
+            surface_id: 1,
+            presented: true,
+            shared: Some(Arc::clone(&shared)),
+            acquired_drawables: None,
+            present_gate: None,
+        };
+        drop(output);
+        assert!(
+            shared.lock().held.is_some(),
+            "dropping an already-presented MetalOutput must not flush a subsequent frame's st.held"
+        );
+        shared.flush();
+        let _ = shared.poll(crate::types::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+    }
+
+    #[test]
+    fn dropping_drawable_before_submit_commits_immediately_without_holding() {
+        let Some(raw) = crate::metal::devices()
+            .into_iter()
+            .next()
+            .or_else(rune_objc::metal::create_system_default_device)
+        else {
+            return;
+        };
+        let caps = device::capabilities(&raw);
+        let desc = crate::types::DeviceDescriptor::default();
+        let Ok((dev, queue)) = device::new(raw, caps, crate::types::Features::empty(), &desc)
+        else {
+            return;
+        };
+        let shared = dev.shared;
+        let layer = CAMetalLayer::new();
+        layer.set_device(Some(&shared.device));
+        layer.set_drawable_size(CGSize::new(4.0, 4.0));
+        let Some(drawable) = autoreleasepool(|| layer.next_drawable()) else {
+            return;
+        };
+        shared.lock().active_drawables += 1;
+        let output = MetalOutput {
+            drawable: Some(drawable),
+            transaction: false,
+            surface_id: 1,
+            presented: false,
+            shared: Some(Arc::clone(&shared)),
+            acquired_drawables: None,
+            present_gate: None,
+        };
+        // Simulate encoding a drawable pass and dropping `MetalOutput` BEFORE `queue.submit()`.
+        let mut enc = crate::metal::encode::MetalEncoder::new(Arc::clone(&shared), None);
+        let _ = crate::metal::compute::open_pass_encoder(
+            enc.rec(),
+            &shared,
+            Keep::default(),
+            None,
+            "test-drawable-drop",
+            true,
+            |_cb| Some(()),
+        );
+        let recorded = enc.finish_direct();
+        drop(output);
+        assert_eq!(shared.lock().active_drawables, 0);
+
+        let serial = queue.submit_direct_no_drain(recorded).index;
+        assert!(serial > 0);
+        assert!(
+            shared.lock().held.is_none(),
+            "drawable submission with active_drawables == 0 must commit immediately instead of installing st.held"
+        );
+        assert!(
+            !shared.arm_held_completion_wake(serial, Box::new(|| panic!("must not arm"))),
+            "arm_held_completion_wake must return false so the caller wakes CompletionWorker"
+        );
+        let _ = shared.poll(crate::types::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
     }
 }

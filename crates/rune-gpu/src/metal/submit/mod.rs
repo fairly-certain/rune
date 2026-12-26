@@ -10,7 +10,7 @@ mod tests;
 
 use std::any::Any;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rune_objc::metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus};
@@ -19,6 +19,39 @@ use rune_core::sync::MutexGuard;
 pub(in crate::metal) type BufferMapCallback = Box<dyn FnOnce(Result<(), crate::types::BufferAsyncError>) + Send + 'static>;
 pub(in crate::metal) type BoxSubmittedWorkDoneCallback = Box<dyn FnOnce() + Send + 'static>;
 pub(in crate::metal) type BoxDeviceLostCallback = Box<dyn FnOnce(crate::types::DeviceLostReason, String) + Send + 'static>;
+pub(in crate::metal) type ArmedWake = Box<dyn FnOnce() + Send>;
+
+/// Per-command-buffer list of one-shot armed completion wake callbacks.
+///
+/// Each callback is invoked at most once: normally from Metal's `addCompletedHandler:` when the
+/// owning command buffer completes, or on [`Drop`] if the owning `Held` or `Pending` entry is
+/// discarded without executing the handler (preventing armed-pending counters from wedging).
+#[derive(Default)]
+pub(in crate::metal) struct ArmedWakes(Vec<ArmedWake>);
+
+impl ArmedWakes {
+    #[inline]
+    pub(in crate::metal) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub(in crate::metal) fn push(&mut self, f: ArmedWake) {
+        self.0.push(f);
+    }
+
+    pub(in crate::metal) fn fire_all(&mut self) {
+        for f in self.0.drain(..) {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
+        }
+    }
+}
+
+impl Drop for ArmedWakes {
+    fn drop(&mut self) {
+        self.fire_all();
+    }
+}
 
 use self::pace::PaceWaiter;
 use super::pool::{SubmitPool, SubmitSlots};
@@ -460,8 +493,22 @@ impl Drop for Keep {
 pub(super) enum Callback {
     Map(BufferMapCallback),
     Done(BoxSubmittedWorkDoneCallback),
+    /// A `Done` callback gated behind a batch's final serial while resolving its completion
+    /// timestamp against the originating command buffer's exact submission serial.
+    DoneAt(BoxSubmittedWorkDoneCallback, u64),
     /// The device's loss, heard before the callbacks of what failed.
     Lost(BoxDeviceLostCallback, crate::types::DeviceLostReason, String),
+}
+
+impl Callback {
+    #[inline]
+    pub(super) fn time_serial(&self, queue_serial: u64) -> Option<u64> {
+        match self {
+            Self::Done(_) => Some(queue_serial),
+            Self::DoneAt(_, time_serial) => Some(*time_serial),
+            Self::Map(_) | Self::Lost(_, _, _) => None,
+        }
+    }
 }
 
 /// A committed command buffer and the resources it references without retaining.
@@ -471,6 +518,10 @@ pub(super) struct Pending {
     pub(super) keep: Keep,
     pub(super) drawable: Option<Obj<CAMetalDrawable>>,
     pub(super) has_external_wait: bool,
+    /// Per-submission armed wakeup callbacks fired when this exact command buffer completes.
+    pub(super) armed_wakes: ArmedWakes,
+    /// Completion timestamp captured directly inside Metal's `addCompletedHandler:`.
+    pub(super) completed_at: Option<Arc<OnceLock<rune_core::time::Instant>>>,
 }
 
 /// A frame's command buffer waiting for `present` so `presentDrawable` lands on the same buffer.
@@ -479,6 +530,8 @@ pub(super) struct Held {
     pub(super) value: u64,
     pub(super) keep: Keep,
     pub(super) has_external_wait: bool,
+    /// Per-submission armed wakeup callbacks attached by `arm_held_completion_wake`.
+    pub(super) armed_wakes: ArmedWakes,
 }
 
 /// Lazy render-pass clears queued since the last submit, committed before `uploads` and any
@@ -505,10 +558,17 @@ pub(crate) struct State {
     /// A frame's command buffer waiting for its drawable's present. While one is held it is the
     /// last assigned value, and every other commit commits it first.
     pub(super) held: Option<Held>,
+    /// Number of unpresented `CAMetalDrawable` outputs currently checked out on this device.
+    /// A drawable command buffer is only held while at least one unpresented output exists to
+    /// present or flush it.
+    pub(super) active_drawables: usize,
     clears: Option<Clears>,
     uploads: Option<Uploads>,
     retire: VecDeque<Pending>,
     pub(super) callbacks: VecDeque<(u64, Callback)>,
+    /// Per-submission Metal completion timestamps captured in `addCompletedHandler:`, kept only
+    /// for serials with pending callbacks and pruned as callbacks dispatch.
+    pub(super) completed_times: VecDeque<(u64, rune_core::time::Instant)>,
     /// Callbacks popped from `callbacks` and currently executing outside the state lock.
     running: usize,
     /// Thread currently owning the single-threaded callback dispatch loop and the serial of the

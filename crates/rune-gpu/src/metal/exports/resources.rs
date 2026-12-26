@@ -254,6 +254,48 @@ pub struct BufferSlice<'a> {
     pub(crate) size: BufferAddress,
 }
 
+/// Same-device deferred `map_async` prepared before acquiring `Shared::lock()`.
+///
+/// Tracks the exact `MetalMapState` and `map_gen` claimed by this submission so submission
+/// revalidation can detect re-entrant mapping mutations and cleanly roll back `pending_map`
+/// if validation subsequently rejects the submission.
+pub(super) struct PreparedDeferredMap {
+    tracker: Arc<MetalMapState>,
+    my_gen: u64,
+    callback: super::super::submit::BufferMapCallback,
+}
+
+impl PreparedDeferredMap {
+    #[inline]
+    pub(super) fn matches_tracker(&self, other: &Arc<MetalMapState>) -> bool {
+        Arc::ptr_eq(&self.tracker, other)
+    }
+
+    /// Returns `true` if a re-entrant callback altered this buffer's mapping state (for example
+    /// completing the map or unmapping and remapping it) after `prepare_deferred_map` ran.
+    pub(super) fn was_mutated_reentrantly(&self) -> bool {
+        let guard = self.tracker.lock();
+        guard.destroyed || guard.map_gen != self.my_gen || !guard.pending_map || guard.mapped.is_some()
+    }
+
+    /// Rolls back `pending_map` if still owned by `my_gen` and delivers `Err(BufferAsyncError)`.
+    pub(super) fn cancel(self) {
+        {
+            let mut guard = self.tracker.lock();
+            if guard.map_gen == self.my_gen && guard.pending_map {
+                guard.pending_map = false;
+                self.tracker.sync_mapped_or_pending(&guard);
+            }
+        }
+        (self.callback)(Err(BufferAsyncError));
+    }
+
+    #[inline]
+    pub(super) fn into_callback(self) -> super::super::submit::BufferMapCallback {
+        self.callback
+    }
+}
+
 impl<'a> BufferSlice<'a> {
     #[inline] #[must_use] pub fn buffer(&self) -> &'a Buffer { self.buffer }
     #[inline] #[must_use] pub fn offset(&self) -> BufferAddress { self.offset }
@@ -265,13 +307,33 @@ impl<'a> BufferSlice<'a> {
         mode: MapMode,
         callback: impl FnOnce(Result<(), BufferAsyncError>) + Send + 'static,
     ) {
+        match self.prepare_deferred_map(mode, callback) {
+            Ok(prepared) => self.buffer.raw.shared.map_after_work(prepared.into_callback()),
+            Err(cb) => cb(Err(BufferAsyncError)),
+        }
+    }
+
+    /// Prepares a deferred `map_async` callback without acquiring `Shared::state`, so callers can
+    /// enqueue it atomically alongside the exact submission serial under `Shared::lock()`.
+    ///
+    /// Returns `Err(callback)` when the buffer cannot be mapped; the caller must invoke it with
+    /// `Err(BufferAsyncError)` outside locks.
+    pub(super) fn prepare_deferred_map(
+        &self,
+        mode: MapMode,
+        callback: impl FnOnce(Result<(), BufferAsyncError>) + Send + 'static,
+    ) -> Result<PreparedDeferredMap, super::super::submit::BufferMapCallback> {
         let Some((tracker, my_gen, range)) = self.prepare_map_async() else {
-            callback(Err(BufferAsyncError));
-            return;
+            return Err(Box::new(callback));
         };
-        self.buffer.raw.shared.map_after_work(Box::new(move |res| {
-            callback(finish_map_after_work(&tracker, my_gen, mode, range, res));
-        }));
+        let tracker_for_cb = Arc::clone(&tracker);
+        Ok(PreparedDeferredMap {
+            tracker,
+            my_gen,
+            callback: Box::new(move |res| {
+                callback(finish_map_after_work(&tracker_for_cb, my_gen, mode, range, res));
+            }),
+        })
     }
 
     #[inline(never)]

@@ -18,7 +18,7 @@ use super::BufferMapCallback;
 use super::super::device::Lost;
 use super::super::trim::{IDLE_QUEUE_SHRINK_CAP, TRIM_PENDING_NONE, TRIM_PENDING_REST};
 use super::super::{Obj, Shared};
-use super::{Callback, Keep, Pending, SPARE_KEEPS, State, TextureUses, completed, failed};
+use super::{ArmedWake, Callback, Keep, Pending, SPARE_KEEPS, State, TextureUses, completed, failed};
 
 const CB_POLL_INITIAL: Duration = Duration::from_micros(50);
 const CB_POLL_MAX: Duration = Duration::from_millis(1);
@@ -52,6 +52,7 @@ fn poll_until(mut ready: impl FnMut() -> bool, deadline: Instant) -> bool {
 struct DispatchView<'a> {
     retired: u64,
     callbacks: &'a mut VecDeque<(u64, Callback)>,
+    completed_times: &'a mut VecDeque<(u64, Instant)>,
     running: &'a mut usize,
     dispatch: &'a mut Option<(ThreadId, u64)>,
 }
@@ -65,10 +66,30 @@ impl DispatchState for State {
         DispatchView {
             retired: self.retired,
             callbacks: &mut self.callbacks,
+            completed_times: &mut self.completed_times,
             running: &mut self.running,
             dispatch: &mut self.dispatch,
         }
     }
+}
+
+fn take_completed_time(
+    completed_times: &mut VecDeque<(u64, Instant)>,
+    callbacks: &VecDeque<(u64, Callback)>,
+    serial: u64,
+) -> Option<Instant> {
+    let idx = completed_times.iter().position(|(s, _)| *s == serial)?;
+    let at = completed_times[idx].1;
+    let still_needed = callbacks
+        .iter()
+        .any(|(s, cb)| cb.time_serial(*s) == Some(serial));
+    if !still_needed {
+        completed_times.remove(idx);
+    }
+    if callbacks.is_empty() {
+        completed_times.clear();
+    }
+    Some(at)
 }
 
 /// Wakes lower-serial waiters when an active dispatch turn steps off a higher-serial callback
@@ -219,6 +240,18 @@ fn dispatch_ready<S: DispatchState>(
                 (is_lost || *at <= view.retired) && up_to.is_none_or(|max| *at <= max)
             });
             if ready && let Some((at, callback)) = view.callbacks.pop_front() {
+                let completed_time = if let Some(time_serial) = callback.time_serial(at) {
+                    let time = take_completed_time(view.completed_times, view.callbacks, time_serial);
+                    if view.callbacks.is_empty() {
+                        view.completed_times.clear();
+                    }
+                    time
+                } else {
+                    if view.callbacks.is_empty() {
+                        view.completed_times.clear();
+                    }
+                    None
+                };
                 if !guard.active {
                     *view.running += 1;
                     guard.active = true;
@@ -228,7 +261,7 @@ fn dispatch_ready<S: DispatchState>(
                 if prev.is_some() {
                     DISPATCH_STEP.notify();
                 }
-                Some((callback, is_lost))
+                Some((callback, is_lost, completed_time))
             } else {
                 if guard.active {
                     debug_assert!(*view.running > 0);
@@ -240,7 +273,7 @@ fn dispatch_ready<S: DispatchState>(
                 None
             }
         };
-        let Some((callback, is_lost)) = next else {
+        let Some((callback, is_lost, completed_time)) = next else {
             // `guard` drops here with `active == false`, releasing `retire` after `state` is
             // unlocked so waiters immediately observe cleared `State::dispatch` and `running`.
             break;
@@ -251,7 +284,10 @@ fn dispatch_ready<S: DispatchState>(
             } else {
                 Ok(())
             }),
-            Callback::Done(f) => f(),
+            Callback::Done(f) | Callback::DoneAt(f, _) => {
+                let _scope = crate::completion_wake::CompletionTimeScope::enter(completed_time);
+                f();
+            }
             Callback::Lost(f, reason, message) => f(reason, message),
         }
     }
@@ -322,6 +358,26 @@ fn wait_callbacks_through<S: DispatchState>(
 }
 
 impl Shared {
+    /// Attaches `on_complete` to a still-held Metal drawable command buffer matching `value` so
+    /// its completion handler invokes the owning worker's wake directly when committed and done.
+    ///
+    /// Returns `false` (without invoking `on_complete`) when `value` is not currently held.
+    pub(in super::super) fn arm_held_completion_wake(
+        &self,
+        value: u64,
+        on_complete: ArmedWake,
+    ) -> bool {
+        let mut st = self.lock();
+        if let Some(held) = st.held.as_mut()
+            && held.value == value
+        {
+            held.armed_wakes.push(on_complete);
+            true
+        } else {
+            false
+        }
+    }
+
     /// `callback` once the work submitted so far finished; at once (in order) on a lost device.
     pub(in super::super) fn after(&self, callback: Callback) {
         let lost = {
@@ -448,6 +504,14 @@ impl Shared {
         if let Some(message) = failed(&p.cb) {
             self.record_lost(st, crate::types::DeviceLostReason::Unknown, message);
         }
+        if let Some(at) = p.completed_at.as_ref().and_then(|c| c.get().copied())
+            && st
+                .callbacks
+                .iter()
+                .any(|(s, cb)| cb.time_serial(*s) == Some(p.value))
+        {
+            st.completed_times.push_back((p.value, at));
+        }
         st.retired = st.retired.max(p.value);
         Some(p)
     }
@@ -563,6 +627,9 @@ impl Shared {
         }
         if st.callbacks.capacity() > IDLE_QUEUE_SHRINK_CAP {
             st.callbacks.shrink_to_fit();
+        }
+        if st.completed_times.is_empty() && st.completed_times.capacity() > IDLE_QUEUE_SHRINK_CAP {
+            st.completed_times.shrink_to_fit();
         }
         if st.frames.is_empty() && st.frames.capacity() > IDLE_QUEUE_SHRINK_CAP {
             st.frames.shrink_to_fit();

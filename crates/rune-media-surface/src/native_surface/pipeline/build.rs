@@ -73,7 +73,8 @@ impl SurfaceRenderer {
     pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Self {
         let layout = Self::bind_layout(device);
         let pipeline = Self::pipeline(device, &layout, format, Blend::SourceOver);
-        Self::with_pipeline(device, format, layout, pipeline, Vec::new())
+        let fast_pipeline = Self::fast_pipeline(device, &layout, format);
+        Self::with_pipeline(device, format, layout, pipeline, fast_pipeline, Vec::new(), Vec::new())
     }
 
     /// Starts compiling the renderer's primary and `extra` target-format pipelines on a thread
@@ -103,11 +104,18 @@ impl SurfaceRenderer {
             let extra_for = extra_formats.clone();
             let spawned = std::thread::Builder::new().name("rune-video-pipeline".into()).spawn(move || {
                 let primary = Self::pipeline(&device_for, &layout_for, format, Blend::SourceOver);
+                let primary_fast = Self::fast_pipeline(&device_for, &layout_for, format);
                 let extra = extra_for
                     .into_iter()
-                    .map(|f| (f, Self::pipeline(&device_for, &layout_for, f, Blend::SourceOver)))
+                    .map(|f| {
+                        (
+                            f,
+                            Self::pipeline(&device_for, &layout_for, f, Blend::SourceOver),
+                            Self::fast_pipeline(&device_for, &layout_for, f),
+                        )
+                    })
                     .collect();
-                sender.send((primary, extra)).ok();
+                sender.send((primary, primary_fast, extra)).ok();
                 // A clip's layer (Windows) needs the punch; it compiles once the pictures can show.
                 #[cfg(target_os = "windows")]
                 {
@@ -150,28 +158,51 @@ impl SurfaceRenderer {
             let build_sync = || {
                 (
                     Self::pipeline(device, &building.layout, building.format, Blend::SourceOver),
+                    Self::fast_pipeline(device, &building.layout, building.format),
                     building
                         .extra_formats
                         .iter()
-                        .map(|&f| (f, Self::pipeline(device, &building.layout, f, Blend::SourceOver)))
+                        .map(|&f| {
+                            (
+                                f,
+                                Self::pipeline(device, &building.layout, f, Blend::SourceOver),
+                                Self::fast_pipeline(device, &building.layout, f),
+                            )
+                        })
                         .collect(),
                 )
             };
-            let (pipeline, extra, worker_live) = match &building.built {
+            let (pipeline, fast_pipeline, extra_all, worker_live) = match &building.built {
                 Some(built) => match built.try_recv() {
-                    Ok((pipeline, extra)) => (pipeline, extra, true),
+                    Ok((pipeline, fast_pipeline, extra)) => (pipeline, fast_pipeline, extra, true),
                     Err(std::sync::mpsc::TryRecvError::Empty) => return None,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        let (pipeline, extra) = build_sync();
-                        (pipeline, extra, false)
+                        let (pipeline, fast_pipeline, extra) = build_sync();
+                        (pipeline, fast_pipeline, extra, false)
                     }
                 },
                 None => {
-                    let (pipeline, extra) = build_sync();
-                    (pipeline, extra, false)
+                    let (pipeline, fast_pipeline, extra) = build_sync();
+                    (pipeline, fast_pipeline, extra, false)
                 }
             };
-            let mut renderer = Self::with_pipeline(device, building.format, building.layout.clone(), pipeline, extra);
+            let mut extra = Vec::with_capacity(extra_all.len());
+            let mut fast_extra = Vec::new();
+            for (f, p, fast) in extra_all {
+                extra.push((f, p));
+                if let Some(fp) = fast {
+                    fast_extra.push((f, fp));
+                }
+            }
+            let mut renderer = Self::with_pipeline(
+                device,
+                building.format,
+                building.layout.clone(),
+                pipeline,
+                fast_pipeline,
+                extra,
+                fast_extra,
+            );
             if worker_live {
                 // The punch arrives on this later, keyed to the primary format `build` compiled.
                 renderer.punch_building = crate::native_surface::lock::lock(&building.punch)
@@ -182,12 +213,15 @@ impl SurfaceRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_pipeline(
         device: &rune_gpu::Device,
         format: rune_gpu::TextureFormat,
         layout: rune_gpu::BindGroupLayout,
         pipeline: rune_gpu::RenderPipeline,
+        fast_pipeline: Option<rune_gpu::RenderPipeline>,
         extra: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
+        fast_extra: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     ) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         let timing_pool = device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY).then(|| {
@@ -239,9 +273,11 @@ impl SurfaceRenderer {
             #[cfg(not(target_arch = "wasm32"))]
             queries_used: std::sync::atomic::AtomicBool::new(false),
             pipeline,
+            fast_pipeline,
             format,
             target_format: format,
             extra,
+            fast_extra,
             additive: None,
             layout,
             sampler,
@@ -292,6 +328,71 @@ impl SurfaceRenderer {
         Self::pipeline_with(device, layout, format, blend_state(blend))
     }
 
+    /// Compiles the lean SDR NV12 passthrough pipeline (`video_sdr_nv12.wgsl`) when the platform's
+    /// runtime WGSL compiler bridge is enabled. Returns `None` otherwise so drawing falls back
+    /// seamlessly to the full `video.wgsl` pipeline.
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(
+            all(target_vendor = "apple", feature = "metal-wgsl-compiler"),
+            all(not(target_vendor = "apple"), feature = "wgsl-compiler"),
+        )
+    ))]
+    pub(super) fn fast_pipeline(
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::BindGroupLayout,
+        format: rune_gpu::TextureFormat,
+    ) -> Option<rune_gpu::RenderPipeline> {
+        // Ensure runtime WGSL compilation hooks are installed when the fast-path shader is not
+        // embedded in a precompiled shader archive.
+        crate::register_wgsl_compiler();
+        let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
+            label: Some("video_sdr_nv12"),
+            source: rune_gpu::ShaderSource::Wgsl(super::WGSL_SDR_NV12.into()),
+        });
+        Some(Self::make_pipeline_entries(
+            device,
+            layout,
+            format,
+            blend_state(Blend::SourceOver),
+            &shader,
+            "vs",
+            &shader,
+            "fs_sdr_nv12_passthrough",
+            "video sdr nv12",
+        ))
+    }
+
+    #[cfg(not(all(
+        not(target_arch = "wasm32"),
+        any(
+            all(target_vendor = "apple", feature = "metal-wgsl-compiler"),
+            all(not(target_vendor = "apple"), feature = "wgsl-compiler"),
+        )
+    )))]
+    pub(super) fn fast_pipeline(
+        _device: &rune_gpu::Device,
+        _layout: &rune_gpu::BindGroupLayout,
+        _format: rune_gpu::TextureFormat,
+    ) -> Option<rune_gpu::RenderPipeline> {
+        None
+    }
+
+    #[inline]
+    pub(super) fn fast_pipeline_for(
+        &self,
+        format: rune_gpu::TextureFormat,
+    ) -> Option<&rune_gpu::RenderPipeline> {
+        if format == self.format {
+            self.fast_pipeline.as_ref()
+        } else {
+            self.fast_extra
+                .iter()
+                .find(|(f, _)| *f == format)
+                .map(|(_, p)| p)
+        }
+    }
+
     fn pipeline_with(device: &rune_gpu::Device, layout: &rune_gpu::BindGroupLayout, format: rune_gpu::TextureFormat, blend: rune_gpu::BlendState) -> rune_gpu::RenderPipeline {
         #[cfg(target_os = "windows")]
         if let Some(pipeline) = crate::native_surface::dxbc::pipeline(device, |vertex, fragment| Self::make_pipeline(device, layout, format, blend, vertex, fragment)) {
@@ -326,17 +427,32 @@ impl SurfaceRenderer {
         vertex: &rune_gpu::ShaderModule,
         fragment: &rune_gpu::ShaderModule,
     ) -> rune_gpu::RenderPipeline {
+        Self::make_pipeline_entries(device, layout, format, blend, vertex, "vs", fragment, "fs", "video")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_pipeline_entries(
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::BindGroupLayout,
+        format: rune_gpu::TextureFormat,
+        blend: rune_gpu::BlendState,
+        vertex: &rune_gpu::ShaderModule,
+        vertex_entry: &str,
+        fragment: &rune_gpu::ShaderModule,
+        fragment_entry: &str,
+        label: &str,
+    ) -> rune_gpu::RenderPipeline {
         let pl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
-            label: Some("video"),
+            label: Some(label),
             bind_group_layouts: &[Some(layout)],
             immediate_size: 0,
         });
         device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
-            label: Some("video"),
+            label: Some(label),
             layout: Some(&pl),
             vertex: rune_gpu::VertexState {
                 module: vertex,
-                entry_point: Some("vs"),
+                entry_point: Some(vertex_entry),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
@@ -345,7 +461,7 @@ impl SurfaceRenderer {
             multisample: Default::default(),
             fragment: Some(rune_gpu::FragmentState {
                 module: fragment,
-                entry_point: Some("fs"),
+                entry_point: Some(fragment_entry),
                 compilation_options: Default::default(),
                 targets: &[Some(rune_gpu::ColorTargetState {
                     format,
@@ -367,6 +483,9 @@ impl SurfaceRenderer {
     pub fn ensure_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         if !self.has_format(format) {
             self.extra.push((format, Self::pipeline(device, &self.layout, format, Blend::SourceOver)));
+            if let Some(fp) = Self::fast_pipeline(device, &self.layout, format) {
+                self.fast_extra.push((format, fp));
+            }
         }
     }
 

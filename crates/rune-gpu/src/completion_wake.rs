@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::sync::Arc;
 #[cfg(any(
     test,
@@ -68,6 +69,42 @@ impl Drop for CompletionWakeGuard {
     }
 }
 
+thread_local! {
+    static CURRENT_COMPLETION_TIME: Cell<Option<rune_core::time::Instant>> =
+        const { Cell::new(None) };
+}
+
+/// Returns the GPU completion-handler timestamp captured for the submission whose
+/// `on_submitted_work_done` callback is currently executing on this thread, if provided by the
+/// backend (for example Metal's `addCompletedHandler:`).
+#[doc(hidden)]
+#[inline]
+pub fn current_completion_timestamp() -> Option<rune_core::time::Instant> {
+    CURRENT_COMPLETION_TIME.with(Cell::get)
+}
+
+/// Scoped RAII guard exposing a per-submission completion timestamp to `on_submitted_work_done`
+/// callbacks on the current thread. Restores the previous value on drop or unwind.
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+pub(crate) struct CompletionTimeScope(Option<rune_core::time::Instant>);
+
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+impl CompletionTimeScope {
+    #[inline]
+    pub(crate) fn enter(timestamp: Option<rune_core::time::Instant>) -> Self {
+        let prev = CURRENT_COMPLETION_TIME.with(|cell| cell.replace(timestamp));
+        Self(prev)
+    }
+}
+
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+impl Drop for CompletionTimeScope {
+    #[inline]
+    fn drop(&mut self) {
+        CURRENT_COMPLETION_TIME.with(|cell| cell.set(self.0));
+    }
+}
+
 /// Registers a lightweight wakeup callback fired when a committed GPU command buffer completes
 /// on Rune's native Metal backend (`MTLCommandBuffer::addCompletedHandler:`).
 ///
@@ -108,6 +145,46 @@ pub fn register_completion_wake(
     )))]
     {
         None
+    }
+}
+
+/// Attaches a one-shot wakeup callback to a still-held Metal drawable command buffer matching
+/// `index` so its `addCompletedHandler:` invokes `on_complete` once `Queue::present` (or
+/// `flush_held`) commits it and the GPU completes.
+///
+/// If the held command buffer is discarded without running its Metal completion handler,
+/// `on_complete` still fires so armed counters cannot wedge. Returns `true` only when `index`
+/// is currently held uncommitted on Rune's native Metal backend; returns `false` (dropping
+/// `on_complete` without calling it) on all other backends or when `index` is not held.
+#[doc(hidden)]
+#[cfg_attr(
+    not(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "test-gpu-noop")
+    )),
+    allow(unused_variables)
+)]
+pub fn arm_held_completion_wake(
+    device: &crate::Device,
+    index: crate::SubmissionIndex,
+    on_complete: Box<dyn FnOnce() + Send>,
+) -> bool {
+    #[cfg(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "test-gpu-noop")
+    ))]
+    {
+        crate::metal::arm_held_completion_wake(device, index.index, on_complete)
+    }
+    #[cfg(not(all(
+        target_vendor = "apple",
+        feature = "metal-backend",
+        not(feature = "test-gpu-noop")
+    )))]
+    {
+        false
     }
 }
 
@@ -477,5 +554,30 @@ mod tests {
         assert!(wakes.take_dirty());
         wakes.unregister(id_next);
         assert!(!wakes.has_listeners());
+    }
+
+    #[test]
+    fn completion_time_scope_nests_and_restores_on_unwind() {
+        assert_eq!(current_completion_timestamp(), None);
+        let t1 = rune_core::time::now();
+        let t2 = t1 + std::time::Duration::from_millis(5);
+
+        {
+            let _outer = CompletionTimeScope::enter(Some(t1));
+            assert_eq!(current_completion_timestamp(), Some(t1));
+            {
+                let _inner = CompletionTimeScope::enter(Some(t2));
+                assert_eq!(current_completion_timestamp(), Some(t2));
+            }
+            assert_eq!(current_completion_timestamp(), Some(t1));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _panic_scope = CompletionTimeScope::enter(None);
+                assert_eq!(current_completion_timestamp(), None);
+                panic!("simulated callback panic");
+            }));
+            assert!(res.is_err());
+            assert_eq!(current_completion_timestamp(), Some(t1));
+        }
+        assert_eq!(current_completion_timestamp(), None);
     }
 }

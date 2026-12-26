@@ -491,6 +491,20 @@ pub(crate) fn completion_wakes(
     as_metal_device(device).map(|d| std::sync::Arc::clone(&d.shared.completion_wakes))
 }
 
+/// Attaches a one-shot wakeup callback to a still-held Metal drawable command buffer matching
+/// `value` so its completion handler invokes `on_complete` once committed and completed.
+#[cfg(not(feature = "test-gpu-noop"))]
+pub(crate) fn arm_held_completion_wake(
+    device: &crate::Device,
+    value: u64,
+    on_complete: Box<dyn FnOnce() + Send>,
+) -> bool {
+    let Some(metal) = as_metal_device(device) else {
+        return false;
+    };
+    metal.shared.arm_held_completion_wake(value, on_complete)
+}
+
 /// Registers or clears a wake callback invoked off the main thread once a contended in-flight
 /// frame on `surface` finishes and retires its drawable back to `CAMetalLayer`.
 ///

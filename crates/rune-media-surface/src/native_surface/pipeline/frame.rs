@@ -188,6 +188,41 @@ fn create_uniform_buffer(device: &rune_gpu::Device, contents: &[u8]) -> rune_sta
 
 const UNENCODED_EPOCH: u64 = u64::MAX;
 
+/// Returns `true` when `u` qualifies for the lean SDR NV12 1-tap passthrough shader
+/// (`video_sdr_nv12.wgsl`), producing pixel-identical output to `video.wgsl::fs`.
+#[inline]
+fn sdr_nv12_fast_path_eligible(u: &Uniforms, filter: ImageFilter) -> bool {
+    if filter != ImageFilter::Linear {
+        return false;
+    }
+    let fmt = (u.color[0].max(0.0) + 0.5) as u32;
+    if fmt != 1 && fmt != 2 {
+        return false;
+    }
+    let color_flags = (u.color[1].max(0.0) + 0.5) as u32;
+    let mode = (u.color[2].max(0.0) + 0.5) as u32;
+    // Require `passthrough_ok` (`srgb_blend && Transfer::Srgb && ColorGamut::Srgb`) and no invert.
+    if mode != 2 || (color_flags & (2 | 8 | 64)) != 0 {
+        return false;
+    }
+    // Non-exact bilinear sampling, no horizontal mirror, identity orientation.
+    if u.sampling[0] > 0.5 || u.sampling[3] > 0.5 || u.orient != [1.0, 0.0, 0.0, 1.0] {
+        return false;
+    }
+    // 1-tap hardware bilinear only (shrink ratio <= 1.5x per axis, rejecting NaN).
+    let w = u.image[2];
+    let h = u.image[3];
+    if !(w > 0.0 && h > 0.0) || !(u.sampling[1] / w <= 1.5 && u.sampling[2] / h <= 1.5) {
+        return false;
+    }
+    // No edge fade, fade offsets, or rounded clip mask.
+    if u.fade != [0; 4] {
+        return false;
+    }
+    // Standard circular or sharp corners only (no continuous `atan2` corners or NaN).
+    u.radii.iter().all(|&r| r >= 0.0)
+}
+
 #[inline]
 const fn should_replace_uniform(encoded_epoch: u64, submit_epoch: u64, uniform_changed: bool) -> bool {
     encoded_epoch == submit_epoch && uniform_changed
@@ -343,6 +378,7 @@ impl SurfaceRenderer {
                 hdr: hdr::hdr_uniform(f.color.transfer, f.hdr_peak_nits, effective_headroom),
                 crop: display.crop_pixel_rect(),
             };
+            let sdr_nv12_fast = sdr_nv12_fast_path_eligible(&u, filter);
             let uniform_bytes: [u8; UNIFORM_BYTES] = bytemuck::cast(u.to_words());
             // The same draw with a new picture keeps its uniform buffer, and its bind group too
             // when the picture is in textures it bound before with the same filter.
@@ -433,6 +469,7 @@ impl SurfaceRenderer {
                     uniform_encoded_epoch: std::sync::atomic::AtomicU64::new(UNENCODED_EPOCH),
                     punch: false,
                     isolated: std::sync::atomic::AtomicBool::new(false),
+                    sdr_nv12_fast,
                 };
                 let last = self.draws.len();
                 let keep_displaced = count < last && super::key_in_draws(
@@ -448,6 +485,7 @@ impl SurfaceRenderer {
             let punch = self.punch_for(self.target_format).is_some() && self.punched.contains(&key);
             let p = &mut self.draws[count];
             p.punch = punch;
+            p.sdr_nv12_fast = sdr_nv12_fast;
             *p.isolated.get_mut() = false;
             p.rect = d.rect;
             p.clip = d.clip;
@@ -690,6 +728,10 @@ impl SurfaceRenderer {
             let (f, pipeline) = self.additive.as_ref().expect("prepared dissolve surface");
             assert_eq!(*f, format);
             pipeline
+        } else if self.draws[index].sdr_nv12_fast
+            && let Some(fast) = self.fast_pipeline_for(format)
+        {
+            fast
         } else if format == self.format {
             &self.pipeline
         } else {
@@ -746,6 +788,33 @@ mod abi_tests {
     fn wgsl_video_uniforms_layout_matches_rust() {
         let source = include_str!("../video.wgsl");
         let module = rune_wgsl::parse_and_validate(source).expect("validate video.wgsl");
+        let layout = rune_wgsl::struct_layout(&module, "Uniforms")
+            .expect("WGSL struct Uniforms not found");
+        assert_eq!(layout.size as usize, std::mem::size_of::<Uniforms>());
+        let expected: &[(&str, usize)] = &[
+            ("viewport", std::mem::offset_of!(Uniforms, viewport)),
+            ("node", std::mem::offset_of!(Uniforms, node)),
+            ("image", std::mem::offset_of!(Uniforms, image)),
+            ("radii", std::mem::offset_of!(Uniforms, radii)),
+            ("clip", std::mem::offset_of!(Uniforms, clip)),
+            ("fade", std::mem::offset_of!(Uniforms, fade)),
+            ("color", std::mem::offset_of!(Uniforms, color)),
+            ("sampling", std::mem::offset_of!(Uniforms, sampling)),
+            ("orient", std::mem::offset_of!(Uniforms, orient)),
+            ("hdr", std::mem::offset_of!(Uniforms, hdr)),
+            ("crop", std::mem::offset_of!(Uniforms, crop)),
+        ];
+        assert_eq!(layout.fields.len(), expected.len());
+        for (member, &(field, offset)) in layout.fields.iter().zip(expected) {
+            assert_eq!(member.name.as_str(), field, "Uniforms.{field} name");
+            assert_eq!(member.offset as usize, offset, "Uniforms.{field} offset");
+        }
+    }
+
+    #[test]
+    fn wgsl_sdr_nv12_uniforms_layout_matches_rust() {
+        let source = include_str!("../video_sdr_nv12.wgsl");
+        let module = rune_wgsl::parse_and_validate(source).expect("validate video_sdr_nv12.wgsl");
         let layout = rune_wgsl::struct_layout(&module, "Uniforms")
             .expect("WGSL struct Uniforms not found");
         assert_eq!(layout.size as usize, std::mem::size_of::<Uniforms>());
@@ -946,6 +1015,208 @@ mod tests {
             assert_eq!(pixel(&p1, 16, 2, 2), [0, 0, 0, 0]);
             assert_eq!(pixel(&p2, 16, 2, 2), [0, 255, 0, 255]);
             assert_eq!(pixel(&p2, 16, 10, 2), [0, 0, 0, 0]);
+        }
+
+        #[test]
+        fn sdr_nv12_fast_path_eligibility_gates_all_fallbacks() {
+            use super::super::{ImageFilter, Uniforms, sdr_nv12_fast_path_eligible};
+            let base = Uniforms {
+                viewport: [64.0, 64.0, 0.0, 0.0],
+                node: [0.0, 0.0, 64.0, 64.0],
+                image: [0.0, 0.0, 64.0, 64.0],
+                radii: [0.0; 4],
+                clip: [0.0, 0.0, 64.0, 64.0],
+                fade: [0; 4],
+                color: [1.0, 1.0, 2.0, 1.0], // NV12 video, BT.709, srgb_blend+Srgb, opacity 1.0
+                sampling: [0.0, 96.0, 96.0, 0.0], // 1.5x shrink ratio (borderline eligible)
+                orient: [1.0, 0.0, 0.0, 1.0],
+                hdr: [1.0, 1.0, 0.0, 0.0],
+                crop: [0.0, 0.0, 96.0, 96.0],
+            };
+            assert!(sdr_nv12_fast_path_eligible(&base, ImageFilter::Linear));
+            let mut full = base;
+            full.color[0] = 2.0; // NV12 full
+            full.radii = [4.0, 8.0, 2.0, 6.0]; // standard circular corners
+            assert!(sdr_nv12_fast_path_eligible(&full, ImageFilter::Linear));
+            assert!(!sdr_nv12_fast_path_eligible(&base, ImageFilter::Nearest));
+
+            let mut u = base; u.color[0] = 0.0; // BGRA
+            assert!(!sdr_nv12_fast_path_eligible(&u, ImageFilter::Linear));
+            u = base; u.color[0] = 3.0; // P010
+            assert!(!sdr_nv12_fast_path_eligible(&u, ImageFilter::Linear));
+            u = base; u.color[1] = 1.0 + 2.0; // Display P3 gamut
+            assert!(!sdr_nv12_fast_path_eligible(&u, ImageFilter::Linear));
+            u = base; u.color[1] = 1.0 + 8.0; // BT.2020 gamut
+            assert!(!sdr_nv12_fast_path_eligible(&u, ImageFilter::Linear));
+            u = base; u.color[1] = 1.0 + 64.0; // Smart Invert
+            assert!(!sdr_nv12_fast_path_eligible(&u, ImageFilter::Linear));
+            u = base; u.color[2] = 0.0; // linear blend
+            assert!(!sdr_nv12_fast_path_eligible(&u, ImageFilter::Linear));
+            u = base; u.color[2] = 3.0; // BT.709 transfer
+            assert!(!sdr_nv12_fast_path_eligible(&u, ImageFilter::Linear));
+            u = base; u.color[2] = 7.0; // PQ transfer
+            assert!(!sdr_nv12_fast_path_eligible(&u, ImageFilter::Linear));
+            u = base; u.sampling[0] = 1.0; // exact 1:1
+            assert!(!sdr_nv12_fast_path_eligible(&u, ImageFilter::Linear));
+            u = base; u.sampling[3] = 1.0; // mirror
+            assert!(!sdr_nv12_fast_path_eligible(&u, ImageFilter::Linear));
+            u = base; u.sampling[1] = 97.0; // > 1.5x shrink
+            assert!(!sdr_nv12_fast_path_eligible(&u, ImageFilter::Linear));
+            u = base; u.orient = [0.0, -1.0, 1.0, 0.0]; // rotated
+            assert!(!sdr_nv12_fast_path_eligible(&u, ImageFilter::Linear));
+            u = base; u.fade = [1, 0, 0, 0]; // edge fade
+            assert!(!sdr_nv12_fast_path_eligible(&u, ImageFilter::Linear));
+            u = base; u.fade = [0, 0, 0, 1]; // rounded clip mask
+            assert!(!sdr_nv12_fast_path_eligible(&u, ImageFilter::Linear));
+            u = base; u.radii = [0.0, -4.0, 0.0, 0.0]; // continuous corner (atan2)
+            assert!(!sdr_nv12_fast_path_eligible(&u, ImageFilter::Linear));
+        }
+
+        #[cfg(any(
+            all(target_vendor = "apple", feature = "metal-wgsl-compiler"),
+            all(not(target_vendor = "apple"), feature = "wgsl-compiler"),
+        ))]
+        #[test]
+        fn sdr_nv12_fast_path_matches_full_video_shader_pixel_for_pixel() {
+            use super::super::super::super::{ColorGamut, Matrix, Transfer, synthetic};
+            use super::super::SurfaceRenderer;
+
+            let Some(gpu) = Gpu::headless_wgpu() else { return };
+            let primary_fmt = rune_gpu::TextureFormat::Bgra8Unorm;
+            let secondary_fmt = rune_gpu::TextureFormat::Bgra8UnormSrgb;
+            let mut full_renderer = SurfaceRenderer::new(&gpu.device, primary_fmt);
+            let mut fast_renderer = SurfaceRenderer::new(&gpu.device, primary_fmt);
+            full_renderer.ensure_format(&gpu.device, secondary_fmt);
+            fast_renderer.ensure_format(&gpu.device, secondary_fmt);
+            assert!(fast_renderer.fast_pipeline.is_some());
+            assert!(
+                fast_renderer.fast_pipeline_for(secondary_fmt).is_some(),
+                "secondary format {secondary_fmt:?} must compile fast_extra pipeline"
+            );
+            // Disable the fast pipelines on `full_renderer` so it always executes `video.wgsl::fs`.
+            full_renderer.fast_pipeline = None;
+            full_renderer.fast_extra.clear();
+
+            // (name, target_fmt, src_dims, format, matrix, radii, rect, clip, opacity, cropped)
+            let cases = [
+                ("nv12_video_bt709_upscale", primary_fmt, (16u32, 16u32), Format::Nv12Video, Matrix::Bt709, [0.0; 4], [0.0, 0.0, 32.0, 32.0], [0.0, 0.0, 32.0, 32.0], 1.0, false),
+                ("nv12_full_bt601_mild_downscale_rounded", primary_fmt, (24, 24), Format::Nv12Full, Matrix::Bt601, [4.0, 7.0, 2.0, 5.0], [0.0, 0.0, 16.0, 16.0], [1.0, 1.0, 15.0, 15.0], 0.75, false),
+                ("nv12_video_bt2020_crop_clip", primary_fmt, (16, 16), Format::Nv12Video, Matrix::Bt2020, [4.0; 4], [0.0, 0.0, 32.0, 32.0], [3.0, 4.0, 29.0, 28.0], 0.85, true),
+                ("nv12_video_fractional_node", primary_fmt, (16, 16), Format::Nv12Video, Matrix::Bt709, [0.0; 4], [0.25, 0.5, 23.5, 22.5], [0.0, 0.0, 32.0, 32.0], 1.0, false),
+                ("nv12_video_large_fractional_origin", primary_fmt, (16, 16), Format::Nv12Video, Matrix::Bt709, [0.0; 4], [0.125, 0.375, 4096.25, 4096.75], [0.0, 0.0, 32.0, 32.0], 1.0, false),
+                ("nv12_video_secondary_bgra8_unorm_srgb", secondary_fmt, (24, 24), Format::Nv12Video, Matrix::Bt709, [3.0; 4], [0.25, 0.5, 16.0, 16.0], [0.0, 0.0, 32.0, 32.0], 0.9, false),
+            ];
+            for (name, target_fmt, (src_w, src_h), format, matrix, radii, rect, clip, opacity, cropped) in cases {
+                let mut frame = synthetic(src_w, src_h, 3);
+                frame.format = format;
+                frame.color = ColorInfo {
+                    matrix,
+                    transfer: Transfer::Srgb,
+                    gamut: ColorGamut::Srgb,
+                };
+                let s = NativeSurface::new();
+                if cropped {
+                    let vf = crate::frame::VideoFrame::builder_from_bytes(frame, 1)
+                        .unwrap()
+                        .crop(crate::frame::CropRect::new(2, 2, src_w - 4, src_h - 4))
+                        .unwrap()
+                        .build();
+                    s.push_video_frame(&vf);
+                } else {
+                    s.push_bytes(frame, 1).unwrap();
+                }
+                let mut d = draw(&s, rect);
+                d.radii = radii;
+                d.clip = clip;
+                d.opacity = opacity;
+                let vp = (32, 32);
+
+                let render_with = |r: &mut SurfaceRenderer| {
+                    r.prepare(&gpu.device, &gpu.queue, &[d.clone()], vp);
+                    assert!(
+                        r.draws[0].sdr_nv12_fast,
+                        "case {name} must qualify for sdr_nv12_fast"
+                    );
+                    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
+                        label: Some("oracle"),
+                        size: rune_gpu::Extent3d { width: vp.0, height: vp.1, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: rune_gpu::TextureDimension::D2,
+                        format: target_fmt,
+                        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                    });
+                    let view = tex.create_view(&Default::default());
+                    let bpr = (vp.0 * 4).div_ceil(256) * 256;
+                    let readback = gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
+                        label: Some("oracle readback"),
+                        size: u64::from(bpr * vp.1),
+                        usage: rune_gpu::BufferUsages::MAP_READ | rune_gpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let mut enc = gpu.device.create_command_encoder(&Default::default());
+                    {
+                        let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                                view: &view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: rune_gpu::Operations {
+                                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                                    store: rune_gpu::StoreOp::Store,
+                                },
+                            })],
+                            ..Default::default()
+                        });
+                        if target_fmt == primary_fmt {
+                            r.draw(&mut pass, 0);
+                        } else {
+                            r.draw_format(&mut pass, 0, target_fmt);
+                        }
+                    }
+                    enc.copy_texture_to_buffer(
+                        rune_gpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
+                        rune_gpu::TexelCopyBufferInfo {
+                            buffer: &readback,
+                            layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(vp.1) },
+                        },
+                        rune_gpu::Extent3d { width: vp.0, height: vp.1, depth_or_array_layers: 1 },
+                    );
+                    r.submit(&gpu.queue, enc);
+                    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
+                    let slice = readback.slice(..);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    slice.map_async(rune_gpu::MapMode::Read, move |res| { tx.send(res).ok(); });
+                    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
+                    rx.recv().unwrap().unwrap();
+                    let mapped = slice.get_mapped_range().unwrap();
+                    let mut out = Vec::with_capacity((vp.0 * vp.1 * 4) as usize);
+                    for row in 0..vp.1 as usize {
+                        let start = row * bpr as usize;
+                        out.extend_from_slice(&mapped[start..start + (vp.0 * 4) as usize]);
+                    }
+                    drop(mapped);
+                    readback.unmap();
+                    out
+                };
+
+                let full_px = render_with(&mut full_renderer);
+                let fast_px = render_with(&mut fast_renderer);
+                assert_eq!(full_px.len(), fast_px.len());
+                for y in 0..vp.1 {
+                    for x in 0..vp.0 {
+                        let i = ((y * vp.0 + x) * 4) as usize;
+                        assert_eq!(
+                            &fast_px[i..i + 4],
+                            &full_px[i..i + 4],
+                            "pixel mismatch in case {name} at ({x}, {y}): fast={:?} full={:?}",
+                            &fast_px[i..i + 4],
+                            &full_px[i..i + 4],
+                        );
+                    }
+                }
+            }
         }
     }
 }

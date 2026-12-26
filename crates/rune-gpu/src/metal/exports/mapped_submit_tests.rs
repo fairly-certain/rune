@@ -987,3 +987,166 @@ fn write_buffer_with_staging_bounds_ordering_and_multi_view() {
     assert!(queue.write_buffer_with(&buf, 0, sz(4)).is_none());
     assert!(!device.is_lost());
 }
+
+#[test]
+fn failed_deferred_maps_run_unlocked_strictly_before_work_done() {
+    let Some((device, queue)) = open_metal() else { return };
+    let src = device.create_buffer_init(&exports::util::BufferInitDescriptor {
+        label: Some("fail_map_src"),
+        contents: &[0x3Cu8; 16],
+        usage: BufferUsages::COPY_SRC,
+    });
+    let dst = device.create_buffer(&BufferDescriptor {
+        label: Some("fail_map_dst"),
+        size: 16,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    // 1-CB path: second `map_buffer_on_submit` on the same buffer fails preparation and must
+    // run strictly before `work_done` (and outside `Shared::state`).
+    let single_events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let (se_done, se_ok, se_fail) = (
+        Arc::clone(&single_events),
+        Arc::clone(&single_events),
+        Arc::clone(&single_events),
+    );
+    let shared_for_single = Arc::clone(&device.0.shared);
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_buffer(&src, 0, &dst, 0, Some(16));
+    enc.on_submitted_work_done(move || se_done.lock().unwrap().push("work_done"));
+    enc.map_buffer_on_submit(&dst, MapMode::Read, .., move |r| {
+        assert!(r.is_ok());
+        se_ok.lock().unwrap().push("ready_map");
+    });
+    enc.map_buffer_on_submit(&dst, MapMode::Read, .., move |r| {
+        assert!(r.is_err());
+        assert!(
+            shared_for_single.state.try_lock().is_some(),
+            "failed map callback must run outside Shared::state"
+        );
+        se_fail.lock().unwrap().push("failed_map");
+    });
+    queue.submit([enc.finish()]);
+    device.poll(PollType::wait_indefinitely()).expect("poll single failed map");
+    assert_eq!(
+        *single_events.lock().unwrap(),
+        vec!["failed_map", "ready_map", "work_done"]
+    );
+    dst.unmap();
+
+    // Multi-CB batch path: a failed map on CB2 must run before CB1's `work_done_1` is published
+    // (and before `ready_map_1` and `work_done_2`), outside `Shared::state`.
+    let dst2 = device.create_buffer(&BufferDescriptor {
+        label: Some("fail_map_dst2"),
+        size: 16,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    dst2.destroy();
+    let batch_events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let (bd1, bm1, bf2, bd2) = (
+        Arc::clone(&batch_events),
+        Arc::clone(&batch_events),
+        Arc::clone(&batch_events),
+        Arc::clone(&batch_events),
+    );
+    let shared_for_batch = Arc::clone(&device.0.shared);
+    let mut enc1 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc1.copy_buffer_to_buffer(&src, 0, &dst, 0, Some(16));
+    enc1.on_submitted_work_done(move || bd1.lock().unwrap().push("work_done_1"));
+    enc1.map_buffer_on_submit(&dst, MapMode::Read, .., move |r| {
+        assert!(r.is_ok());
+        bm1.lock().unwrap().push("ready_map_1");
+    });
+    let mut enc2 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc2.on_submitted_work_done(move || bd2.lock().unwrap().push("work_done_2"));
+    enc2.map_buffer_on_submit(&dst2, MapMode::Read, .., move |r| {
+        assert!(r.is_err());
+        assert!(
+            shared_for_batch.state.try_lock().is_some(),
+            "batch failed map callback must run outside Shared::state"
+        );
+        bf2.lock().unwrap().push("failed_map_2");
+    });
+    queue.submit([enc1.finish(), enc2.finish()]);
+    device.poll(PollType::wait_indefinitely()).expect("poll batch failed map");
+    assert_eq!(
+        *batch_events.lock().unwrap(),
+        vec!["failed_map_2", "ready_map_1", "work_done_1", "work_done_2"]
+    );
+    dst.unmap();
+}
+
+#[test]
+fn reentrant_failed_map_mapping_used_buffer_rejects_submission_and_cancels_ready_maps() {
+    let Some((device, queue)) = open_metal() else { return };
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let src = device.create_buffer(&BufferDescriptor {
+        label: Some("reentrant_src"),
+        size: 16,
+        usage: BufferUsages::COPY_SRC | BufferUsages::MAP_WRITE,
+        mapped_at_creation: false,
+    });
+    let dst = device.create_buffer(&BufferDescriptor {
+        label: Some("reentrant_dst"),
+        size: 16,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let dead = device.create_buffer(&BufferDescriptor {
+        label: Some("reentrant_dead"),
+        size: 16,
+        usage: BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    dead.destroy();
+
+    let ready_err = Arc::new(AtomicBool::new(false));
+    let done_ran = Arc::new(AtomicBool::new(false));
+    let reentrant_mapped = Arc::new(AtomicBool::new(false));
+    let (re, dr, rm) = (
+        Arc::clone(&ready_err),
+        Arc::clone(&done_ran),
+        Arc::clone(&reentrant_mapped),
+    );
+    let src_for_cb = src.clone();
+    let dev_for_cb = device.clone();
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_buffer(&src, 0, &dst, 0, Some(16));
+    enc.on_submitted_work_done(move || dr.store(true, Ordering::SeqCst));
+    enc.map_buffer_on_submit(&dst, MapMode::Read, .., move |r| {
+        re.store(r.is_err(), Ordering::SeqCst);
+    });
+    enc.map_buffer_on_submit(&dead, MapMode::Read, .., move |r| {
+        assert!(r.is_err());
+        // Re-entrantly map `src` (referenced by this pending submission) and poll before returning!
+        let rm2 = Arc::clone(&rm);
+        src_for_cb.slice(..).map_async(MapMode::Write, move |res| {
+            rm2.store(res.is_ok(), Ordering::SeqCst);
+        });
+        let _ = dev_for_cb.poll(PollType::wait_indefinitely());
+    });
+
+    queue.submit([enc.finish()]);
+    let err = rune_core::task::block_on(scope.pop());
+    assert!(
+        err.is_some(),
+        "submission must be rejected with Validation error after re-entrant mapping of used buffer"
+    );
+    assert!(reentrant_mapped.load(Ordering::SeqCst));
+    assert!(
+        ready_err.load(Ordering::SeqCst),
+        "prepared ready_map must be cancelled and notified with Err"
+    );
+    assert!(
+        !dst.is_mapped_or_pending(),
+        "cancelled ready_map must roll back pending_map so dst is reusable"
+    );
+    assert!(
+        !done_ran.load(Ordering::SeqCst),
+        "rejected submission must not run work_done"
+    );
+    src.unmap();
+}
