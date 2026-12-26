@@ -1073,7 +1073,7 @@ mod tests {
         }
 
         #[cfg(any(
-            all(target_vendor = "apple", feature = "metal-wgsl-compiler"),
+            all(target_vendor = "apple", any(feature = "metal-backend", feature = "metal-wgsl-compiler")),
             all(not(target_vendor = "apple"), feature = "wgsl-compiler"),
         ))]
         #[test]

@@ -328,13 +328,15 @@ impl SurfaceRenderer {
         Self::pipeline_with(device, layout, format, blend_state(blend))
     }
 
-    /// Compiles the lean SDR NV12 passthrough pipeline (`video_sdr_nv12.wgsl`) when the platform's
-    /// runtime WGSL compiler bridge is enabled. Returns `None` otherwise so drawing falls back
-    /// seamlessly to the full `video.wgsl` pipeline.
+    /// Builds the lean SDR NV12 passthrough pipeline (`video_sdr_nv12.wgsl`). On Apple targets
+    /// with `metal-backend` it resolves from `video_native*.metallib` with zero runtime WGSL
+    /// compilation; otherwise it falls back to the platform's runtime WGSL compiler when enabled.
+    /// Returns `None` when neither path is available so drawing falls back seamlessly to the full
+    /// `video.wgsl` pipeline.
     #[cfg(all(
         not(target_arch = "wasm32"),
         any(
-            all(target_vendor = "apple", feature = "metal-wgsl-compiler"),
+            all(target_vendor = "apple", any(feature = "metal-backend", feature = "metal-wgsl-compiler")),
             all(not(target_vendor = "apple"), feature = "wgsl-compiler"),
         )
     ))]
@@ -343,8 +345,10 @@ impl SurfaceRenderer {
         layout: &rune_gpu::BindGroupLayout,
         format: rune_gpu::TextureFormat,
     ) -> Option<rune_gpu::RenderPipeline> {
-        // Ensure runtime WGSL compilation hooks are installed when the fast-path shader is not
-        // embedded in a precompiled shader archive.
+        #[cfg(target_vendor = "apple")]
+        crate::native_surface::metal::register_builtin_library();
+        // Ensure runtime WGSL compilation hooks are installed when a runtime compiler is enabled
+        // (no-op when compiled without `wgsl-compiler`).
         crate::register_wgsl_compiler();
         let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("video_sdr_nv12"),
@@ -366,7 +370,7 @@ impl SurfaceRenderer {
     #[cfg(not(all(
         not(target_arch = "wasm32"),
         any(
-            all(target_vendor = "apple", feature = "metal-wgsl-compiler"),
+            all(target_vendor = "apple", any(feature = "metal-backend", feature = "metal-wgsl-compiler")),
             all(not(target_vendor = "apple"), feature = "wgsl-compiler"),
         )
     )))]
