@@ -933,3 +933,16 @@ fn fixup_plan_small_buf_inline_and_spill_parity() {
         }
     }
 }
+
+#[test]
+fn next_completion_target_selects_earliest_incomplete_serial() {
+    use super::next_completion_target;
+
+    assert_eq!(next_completion_target(0, 0), None);
+    assert_eq!(next_completion_target(5, 5), None);
+    assert_eq!(next_completion_target(6, 5), None);
+    assert_eq!(next_completion_target(0, 1), Some(1));
+    assert_eq!(next_completion_target(5, 10), Some(6));
+    assert_eq!(next_completion_target(u64::MAX - 1, u64::MAX), Some(u64::MAX));
+    assert_eq!(next_completion_target(u64::MAX, u64::MAX), None);
+}
