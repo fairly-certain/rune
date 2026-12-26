@@ -54,7 +54,7 @@ fn windfoil_wgsl(clip: &str, shader: &str, outline: &str) -> String {
     )
 }
 
-/// Canonical `(group, label, wgsl)` inventory of all 47 built-in shaders partitioned by owning
+/// Canonical `(group, label, wgsl)` inventory of all 48 built-in shaders partitioned by owning
 /// Metal library: `"core"` (flat-frame shaders), `"uber"` (iOS core only; macOS uses
 /// `uber*_native.metallib`), `"effects"` (lazily registered offscreen layer effects,
 /// backdrop-blur, and mipmap shaders), `"media"` (`rune-media-surface`), `"fx"` (`rune-fx`), and
@@ -263,6 +263,12 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             "media",
             "rune-media/video.wgsl",
             include_str!("../../rune-media-surface/src/native_surface/video.wgsl").to_owned(),
+        ),
+        (
+            "media",
+            "rune-media/video_sdr_nv12.wgsl",
+            include_str!("../../rune-media-surface/src/native_surface/video_sdr_nv12.wgsl")
+                .to_owned(),
         ),
         // rune-fx
         (
@@ -643,7 +649,7 @@ fn every_builtin_shader_source_matches_precompiled_table() {
         "rune-media-surface SOURCES drifted; run scripts/precompile-metal-shaders.sh"
     );
 
-    // Verify zero overlap across core (iOS), effects, fx, light, and media, and full 47-shader coverage.
+    // Verify zero overlap across core (iOS), effects, fx, light, and media, and full 48-shader coverage.
     let mut all_sources = Vec::new();
     for part in [&rec_core_ios, &rec_effects, &rec_fx, &rec_light, &rec_media] {
         all_sources.extend_from_slice(part);
@@ -658,11 +664,11 @@ fn every_builtin_shader_source_matches_precompiled_table() {
     );
     assert_eq!(
         all_sources.len(),
-        47,
-        "expected 47 total precompiled built-in shaders across split libraries"
+        48,
+        "expected 48 total precompiled built-in shaders across split libraries"
     );
 
-    // Verify all 112 pipeline keys resolve across core (iOS) + effects + fx + light + media with zero overlap.
+    // Verify all 114 pipeline keys resolve across core (iOS) + effects + fx + light + media with zero overlap.
     let mut all_keys = Vec::new();
     for keys in [
         parse_function_keys(core_table, "const IOS_FUNCTIONS:"),
@@ -684,8 +690,8 @@ fn every_builtin_shader_source_matches_precompiled_table() {
     );
     assert_eq!(
         all_keys.len(),
-        112,
-        "expected all 112 precompiled pipeline keys across split libraries"
+        114,
+        "expected all 114 precompiled pipeline keys across split libraries"
     );
     assert!(
         effects_table.contains("pub(super) static SOURCES:"),

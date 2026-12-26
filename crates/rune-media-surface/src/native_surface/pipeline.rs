@@ -41,7 +41,7 @@ include!("wgsl_gen.rs.inc");
 #[cfg(all(
     not(target_arch = "wasm32"),
     any(
-        all(target_vendor = "apple", feature = "metal-wgsl-compiler"),
+        all(target_vendor = "apple", any(feature = "metal-backend", feature = "metal-wgsl-compiler")),
         all(not(target_vendor = "apple"), feature = "wgsl-compiler"),
     )
 ))]
@@ -791,6 +791,16 @@ impl SurfaceRenderer {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn extra_formats(&self) -> Vec<rune_gpu::TextureFormat> {
         self.extra.iter().map(|(f, _)| *f).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_fast_pipeline(&self) -> bool {
+        self.fast_pipeline.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn draw_uses_fast_path(&self, index: usize) -> bool {
+        self.draws[index].sdr_nv12_fast
     }
 }
 

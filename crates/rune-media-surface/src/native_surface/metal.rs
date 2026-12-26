@@ -1,5 +1,5 @@
 //! Crate-local precompiled native Metal shader library (`video_native*.metallib`) for
-//! `rune-media-surface`'s `SurfaceRenderer` (`video.wgsl`).
+//! `rune-media-surface`'s `SurfaceRenderer` (`video.wgsl`, `video_sdr_nv12.wgsl`).
 //!
 //! Registered lazily on `SurfaceRenderer` video pipeline creation so binaries that never draw
 //! video or native surfaces dead-strip its `.metallib` bitcode completely under Thin LTO.
@@ -30,8 +30,8 @@ pub(super) fn library_for_target(target_os: &str, target_abi: &str) -> Option<&'
     }
 }
 
-/// Registers `rune-media-surface`'s precompiled native Metal shader library (`video.wgsl`) with
-/// `rune-gpu`.
+/// Registers `rune-media-surface`'s precompiled native Metal shader library (`video.wgsl`,
+/// `video_sdr_nv12.wgsl`) with `rune-gpu`.
 ///
 /// Idempotent and zero-cost after the first call; no-op on non-Apple targets or when
 /// `rune-gpu/metal-backend` is disabled.
