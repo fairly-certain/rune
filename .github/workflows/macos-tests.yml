@@ -53,7 +53,7 @@ jobs:
     name: macOS — Shard 1 (foundation)
     needs: changes
     if: needs.changes.outputs.test == 'true'
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: groundbox-macos
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
@@ -86,7 +86,7 @@ jobs:
     name: macOS — Shard 2 (rune-core-suite)
     needs: changes
     if: needs.changes.outputs.test == 'true'
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: groundbox-macos
     timeout-minutes: 120
     env:
       # Uses [profile.test.package.*] opt-level = 0 from Cargo.toml. Pre-split `rune --lib` test __text
@@ -114,7 +114,7 @@ jobs:
     name: macOS — Shard 3 (kit-and-web-apps)
     needs: changes
     if: needs.changes.outputs.test == 'true'
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: groundbox-macos
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
@@ -137,7 +137,7 @@ jobs:
     name: macOS — Shard 4 (tools-and-matrix)
     needs: changes
     if: needs.changes.outputs.test == 'true'
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: groundbox-macos
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
@@ -185,7 +185,7 @@ jobs:
     name: macOS — Apple private API audit
     needs: changes
     if: needs.changes.outputs.test == 'true'
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: groundbox-macos
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5

@@ -91,7 +91,7 @@ jobs:
   ios:
     needs: changes
     if: needs.changes.outputs.run == 'true'
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: groundbox-macos
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
