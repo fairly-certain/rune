@@ -1,6 +1,8 @@
 # Nextest configuration for CI and local test runs.
 # Hung tests warn at 30 s and terminate at 60 s (2 periods) instead of burning a 90-minute job.
 
+nextest-version = "0.9.150"
+
 [test-groups.heavy-gpu-burst]
 max-threads = 1
 
