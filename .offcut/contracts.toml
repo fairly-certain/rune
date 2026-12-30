@@ -1,0 +1,77 @@
+# Verified repo invariants for `rune`, consumed locally by Offcut.
+
+[[artifacts]]
+ecosystem = "repo"
+name = "rune"
+version = "local"
+knowledge_class = "private-org"
+
+[[notes]]
+target = "repo:rune@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Active fork branch is `fairly-certain`; upstream `dev` is fast-forward-only because downstream apps pin its commits. Never force-push or rewrite `dev`."
+fix = "Commit fork work on `fairly-certain` and fast-forward `dev` only when syncing upstream."
+path_globs = ["scripts/sync-upstream.sh", ".github/workflows/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:rune@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Do not add `pub` fields to `AppSpec`, `Env`, `PaletteSeed`, `TextStyle`, `RunOptions`, `ScrollSpec`, `Span`, `ByteFrame`, `SurfaceDraw`, `LayerSpec`, or `WindowSpec<S>`."
+fix = "Add builder methods instead; keep `WindowOptions` and `OverlaySpec<T>` marked `#[non_exhaustive]`."
+path_globs = ["crates/rune-core/**", "crates/rune-el/**", "crates/rune-host/**", "crates/rune-paint/**", "crates/rune-image/**", "crates/rune-media-surface/**", "crates/rune-kit-core/**", "crates/rune-text-types/**", "crates/rune/src/flat_core/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:rune@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Changing public methods on `El`, `Cx`, `Tx`, `App`, or `AppSpec` drifts `docs/api-index.md`; changing public API names, CLI commands, or examples drifts hand-written docs."
+fix = "Run `python3 scripts/gen-api-index.py` and `python3 scripts/check_docs_sync.py` after public API/CLI/example edits."
+path_globs = ["crates/rune-el/**", "crates/rune-host/**", "crates/rune/**", "crates/rune-cli/**", "docs/api-index.md", "examples/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:rune@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "New or edited `.wgsl` shaders must stay precompiled for shipping no-WGSL-compiler Metal builds, and `wgsl_gen.rs.inc` must stay in sync with `video.wgsl`."
+fix = "Run `scripts/precompile-metal-shaders.sh` for Metal shaders and `python3 scripts/check-video-wgsl-gen.py` for video WGSL edits."
+path_globs = ["crates/rune-media-surface/**", "crates/rune-render-core/src/shaders/**", "crates/rune-light/src/metal_table.rs", "scripts/precompile-metal-shaders.sh", "scripts/check-video-wgsl-gen.py"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:rune@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Keep non-test Rust files <800 lines (1,500 cap), sibling tests <1,000 lines, folders <=40 files (error at 60), and `mod`/`pub use` sorted one item per line in `lib.rs`."
+fix = "Verify with `scripts/file-size.sh` and check `scripts/file-size-exceptions.txt` / `scripts/folder-shape-exceptions.txt`."
+path_globs = ["crates/**", "scripts/file-size-exceptions.txt", "scripts/folder-shape-exceptions.txt"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:rune@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Direct `cargo` calls can inherit stale toolchain env vars, GPU-less Linux tests fail without noop opt-in, and benchmark scripts refuse non-perf builds."
+fix = "Unset `RUSTUP_TOOLCHAIN`, `RUSTFLAGS`, `CARGO_BUILD_BUILD_DIR`; use `RUNE_ALLOW_NO_GPU=1` + `rune/test-gpu-noop` on headless Linux; use `--profile perf` for benchmarks."
+path_globs = ["crates/rune-gpu/**", "crates/rune/**", ".cargo/config.toml", "perf/**", "scripts/check-matrix.sh"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:rune@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "`.github/workflows/macos-tests.yml` must remain `schedule` and `workflow_dispatch` only (owner decision to avoid automatic macOS runner triggers)."
+fix = "Do not re-add `push` or `pull_request` triggers to `.github/workflows/macos-tests.yml`."
+path_globs = [".github/workflows/macos-tests.yml"]
+trust = "human-authored"
