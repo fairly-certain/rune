@@ -75,3 +75,14 @@ fact = "`.github/workflows/macos-tests.yml` must remain `schedule` and `workflow
 fix = "Do not re-add `push` or `pull_request` triggers to `.github/workflows/macos-tests.yml`."
 path_globs = [".github/workflows/macos-tests.yml"]
 trust = "human-authored"
+
+[[notes]]
+target = "repo:rune@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "clippy.toml bans std::env::var, SystemTime::now, and Instant::now (backed by lint/planted/check.sh); use rune_core::{env,time} and shared test-support fakes (rune/rune-runtime/rune-el features)."
+fix = "Route env/clock reads through rune_core::{env,time} and run `bash lint/planted/check.sh` after editing clippy.toml."
+error_regex = "clippy::disallowed[_-]methods"
+path_globs = ["clippy.toml", "lint/planted/**", "crates/**"]
+trust = "observed-verified"
